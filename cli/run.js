@@ -609,7 +609,7 @@ async function watchQuickOrders(orders) {
           console.log(`   ${paint('bold', 'Hasil tersimpan :')} ${saved.txtFile}`);
           markOrderPaid(o.order_id);
         } catch (e) {
-          console.log(err(`QR eSIM ${o.order_number} gagal diambil: ${(e.message || e).split('\n')[0]} — ambil lagi lewat menu "Ambil QR eSIM".`));
+          console.log(err(`QR eSIM ${o.order_number} gagal diambil: ${e.message || e} — ambil lagi lewat menu "Ambil QR eSIM".`));
         }
         o.done = true;
       } else if (o.status === 21 || isExpiredUnpaid(o, o.status)) {
@@ -906,7 +906,7 @@ async function paymentHistoryMenu() {
       }
       console.log(`  ${paint('bold', o.order_id)} — ${o.order_number} | ${o.package_name} | ${paint('green', rupiah(o.total_price))} → ${statusLabel(res.status)}${note}`);
     } catch (e) {
-      console.log(`  ${paint('bold', o.order_id)} — ${err('gagal cek: ' + (e.message || e).split('\n')[0])}`);
+      console.log(`  ${paint('bold', o.order_id)} — ${err('gagal cek: ' + (e.message || e))}`);
     }
     await sleep(300);
   }
@@ -1039,7 +1039,9 @@ ${paint('bold', 'MENU UTAMA')}
       else if (choice === '8') await paymentHistoryMenu();
       else if (choice === '9') await dbMenu();
     } catch (e) {
-      console.log('\n' + err(e && e.message ? e.message.split('\n')[0] : String(e)));
+      // Tampilkan pesan error SELENGKAPNYA (jangan potong baris pertama):
+      // body balasan server (alasan 400/429/dsb) ada di baris berikutnya.
+      console.log('\n' + err(e && e.message ? e.message : String(e)));
     }
     if (choice !== '0') {
       await ask(paint('gray', '\nTekan Enter untuk kembali ke menu...'));
