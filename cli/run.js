@@ -51,7 +51,6 @@ const C = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
   dim: '\x1b[2m',
-  black: '\x1b[30m',
   red: '\x1b[31m',
   green: '\x1b[32m',
   yellow: '\x1b[33m',
@@ -59,7 +58,8 @@ const C = {
   magenta: '\x1b[35m',
   cyan: '\x1b[36m',
   gray: '\x1b[90m',
-  bgCyan: '\x1b[46m',
+  white: '\x1b[97m',
+  bgBlue: '\x1b[44m',
 };
 const paint = (color, s) => C[color] + s + C.reset;
 const ok = (s) => paint('green', '✅ ' + s);
@@ -1026,11 +1026,14 @@ function showEsimResult(prov, o, esim, orderDate) {
   const p = PROV[prov];
   const days = p.validDays || 45;
   const W = TICKET_W;
-  // Band tiket: latar cyan + teks hitam tebal (aman di semua terminal —
-  // kalaupun latar berwarna tidak didukung, teks hitam tetap terbaca).
-  console.log('\n' + C.bgCyan + C.black + C.bold + ticketBandText(p.label) + C.reset);
+  // Band tiket: latar biru pekat + teks putih tebal — kontras kuat di tema
+  // putih maupun gelap, dan aman di semua terminal (warna standar ANSI).
+  console.log('\n' + C.bgBlue + C.white + C.bold + ticketBandText(p.label) + C.reset);
   console.log('');
-  if (o.order_number) console.log(`   ${paint('bold', 'Nomor          :')} ${paint('bold', o.order_number)}`);
+  // Nomor dibaca toleran (order_number atau orderNumber) — pemanggil dari
+  // jalur polling sempat mengirim camelCase sehingga nomornya hilang.
+  const orderNumber = o.order_number || o.orderNumber || '-';
+  console.log(`   ${paint('bold', 'Nomor          :')} ${paint('bold', orderNumber)}`);
   console.log(`   ${paint('bold', 'Nomor Order    :')} ${o.order_id}`);
   if (o.package_name) console.log(`   ${paint('bold', 'Paket          :')} ${o.package_name}`);
   showEsimDates(orderDate, days);
@@ -1043,7 +1046,7 @@ function showEsimResult(prov, o, esim, orderDate) {
   const shown = printQR(esim.activation_code, 'QR eSIM', indent, false);
   const saved = saveEsimResult({
     providerLabel: p.label, filePrefix: p.hasilPrefix,
-    orderId: o.order_id, orderNumber: o.order_number, packageName: o.package_name,
+    orderId: o.order_id, orderNumber, packageName: o.package_name,
     orderDate, activationCode: esim.activation_code, qrCode: esim.qrCode,
     validDays: days,
   });
@@ -1082,7 +1085,14 @@ async function watchOrder(prov, orderId, orderCode, meta = {}) {
     if (res.status === 3) {
       console.log(paint('green', `[${now}] PAID. Mengambil QR eSIM...`));
       const esim = await fetchEsimFor(prov, { order_id: orderId, order_code: orderCode, ...meta });
-      showEsimResult(prov, { order_id: orderId, ...meta }, esim, meta.orderDate);
+      // meta dari pemanggil memakai camelCase (orderNumber) — normalisasi ke
+      // snake_case seperti objek order dari createOrderFor/readHistory,
+      // supaya showEsimResult selalu dapat o.order_number.
+      showEsimResult(prov, {
+        order_id: orderId, ...meta,
+        order_number: meta.orderNumber || meta.order_number,
+        package_name: meta.packageName || meta.package_name,
+      }, esim, meta.orderDate || meta.order_date);
       markOrderPaid(prov, orderId);
       return { paid: true, qr_png: null, activation_code: esim.activation_code };
     }
