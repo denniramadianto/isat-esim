@@ -516,9 +516,22 @@ function ask(q) {
   r.setPrompt(q);
   r.prompt();
   return new Promise((resolve) => {
-    if (lineQueue.length) return resolve(lineQueue.shift().trim());
-    if (stdinEnded) return resolve('');
-    lineWaiters.push((line) => resolve(line.trim()));
+    // PENTING: begitu jawaban masuk, prompt harus dikosongkan.
+    // Kalau tidak, prompt basi ini TETAP jadi rl._prompt — dan setiap
+    // refresh baris sesudahnya (mis. resize saat polling Quick Order
+    // mencetak "[20.05.52] masih menunggu...") menggambar ulang
+    // pertanyaan lama itu lagi, seolah-olah aplikasi bertanya ulang
+    // ("Berapa eSIM yang mau dibuat sekaligus?") padahal order sudah
+    // dibuat dan polling sedang jalan — bug yang dilaporkan user
+    // 28 Nov 2026 20:05 WIB. Dengan prompt dikosongkan, refresh
+    // berikutnya tidak menggambar apa-apa.
+    const done = (line) => {
+      r.setPrompt('');
+      resolve(line.trim());
+    };
+    if (lineQueue.length) return done(lineQueue.shift());
+    if (stdinEnded) return done('');
+    lineWaiters.push(done);
   });
 }
 async function askChoice(q, valid) {
