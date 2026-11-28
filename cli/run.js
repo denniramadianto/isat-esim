@@ -1487,9 +1487,9 @@ async function huntMenu(prov) {
 }
 
 // ---------------------------------------------------------------- database nomor cantik
-function dbTableRows(list) {
+function dbTableRows(list, offset = 0) {
   return list.map((e, i) => [
-    String(i + 1),
+    String(offset + i + 1),
     paint('bold', e.number),
     String(e.digits),
     `${e.pattern}: ${e.runs.join(',')}`,
@@ -1499,9 +1499,32 @@ function dbTableRows(list) {
   ]);
 }
 
+// Satu halaman database = 50 nomor. Nomor urut di tabel mengikuti tampilan
+// saat ini (tanpa filter: 1..total; dengan filter: 1..jumlah yang cocok),
+// supaya order/hapus bisa menunjuk nomor di halaman mana pun.
+const DB_PAGE_SIZE = 50;
+// Filter database: satu filter aktif dalam satu waktu (pilih yang baru =
+// mengganti yang lama). Tipe: digits (10/11/12), pattern (triple/quartet),
+// contains (nomor mengandung angka tertentu, misal 112233).
+function matchDbFilter(e, f) {
+  if (!f) return true;
+  if (f.type === 'digits') return e.digits === f.value;
+  if (f.type === 'pattern') return e.pattern === f.value;
+  if (f.type === 'contains') return String(e.number).includes(f.value);
+  return true;
+}
+function filterLabel(f) {
+  if (!f) return 'tanpa filter';
+  if (f.type === 'digits') return `${f.value} digit`;
+  if (f.type === 'pattern') return f.value === 'triple' ? 'Triple' : 'Quartet';
+  if (f.type === 'contains') return `mengandung '${f.value}'`;
+  return '';
+}
 async function dbMenu(prov) {
   const p = PROV[prov];
   section(`💎 Database Nomor Cantik — ${p.label}`);
+  let page = 0;
+  let filter = null;
   const showTable = () => {
     const db = p.core.loadDb();
     const sum = p.core.summarizeDb(db);
@@ -1510,25 +1533,77 @@ async function dbMenu(prov) {
       `${(sum.byDigits['12'] || 0)}x 12 digit; ` +
       `${(sum.byPattern.triple || 0)} triple, ${(sum.byPattern.quartet || 0)} quartet) — ${p.dbLabel}`);
     console.log(paint('gray', 'Nomor di sini hanya ID yang pernah terlihat — sebelum order, ketersediaan dicek ulang ke server.'));
-    const list = db.numbers.slice(0, 50);
-    if (!list.length) {
+    if (filter) console.log(`Filter aktif: ${paint('bold', filterLabel(filter))} — ketik F untuk ganti/hapus.`);
+    const view = db.numbers.filter((e) => matchDbFilter(e, filter));
+    const total = view.length;
+    const totalPages = Math.max(1, Math.ceil(total / DB_PAGE_SIZE));
+    if (page > totalPages - 1) page = totalPages - 1;
+    if (page < 0) page = 0;
+    const start = page * DB_PAGE_SIZE;
+    const list = view.slice(start, start + DB_PAGE_SIZE);
+    if (!db.numbers.length) {
       console.log(info('Database kosong — isi dulu lewat menu "Hunt Nomor Cantik".'));
-      return { db, list };
+      return { db, view, list, totalPages };
     }
-    if (db.numbers.length > 50) console.log(paint('gray', `Menampilkan 50 dari ${db.numbers.length} nomor.`));
+    if (!list.length) {
+      console.log(info(`Tidak ada nomor yang cocok dengan filter "${filterLabel(filter)}" — ketik F untuk ganti/hapus filter.`));
+      return { db, view, list, totalPages };
+    }
+    if (total > DB_PAGE_SIZE) {
+      console.log(paint('gray', `Menampilkan ${start + 1}–${start + list.length} dari ${total} nomor${filter ? ` (filter: ${filterLabel(filter)})` : ''} — halaman ${page + 1}/${totalPages}.`));
+    } else if (filter) {
+      console.log(paint('gray', `Menampilkan ${total} nomor (filter: ${filterLabel(filter)}).`));
+    }
     console.log('');
-    printTable(['No', 'Nomor', 'Digit', 'Pola', 'Status'], dbTableRows(list), [4, 13, 6, 16, 16]);
-    return { db, list };
+    printTable(['No', 'Nomor', 'Digit', 'Pola', 'Status'], dbTableRows(list, start), [4, 13, 6, 16, 16]);
+    return { db, view, list, totalPages };
   };
-  let { db, list } = showTable();
-  if (!list.length) return;
+  let { db, view, list, totalPages } = showTable();
+  if (!db.numbers.length) return;
   for (;;) {
-    const act = (await ask('\n[O] Order nomor  •  [H] Hapus nomor  •  [R] Refresh ketersediaan  •  [K] Kembali: ')).toLowerCase();
+    const act = (await ask('\n[N] Next  •  [P] Prev  •  [O] Order  •  [H] Hapus  •  [R] Refresh  •  [F] Filter  •  [K] Kembali: ')).toLowerCase();
     if (act === 'k' || act === '') return;
+    if (act === 'n') {
+      if (page >= totalPages - 1) { console.log(info('Sudah di halaman terakhir.')); continue; }
+      page++;
+      ({ db, view, list, totalPages } = showTable());
+      continue;
+    }
+    if (act === 'p') {
+      if (page <= 0) { console.log(info('Sudah di halaman pertama.')); continue; }
+      page--;
+      ({ db, view, list, totalPages } = showTable());
+      continue;
+    }
+    if (act === 'f') {
+      console.log('\nFilter database' + (filter ? ` (aktif: ${filterLabel(filter)})` : '') + ':');
+      console.log('  [1] 10 digit    [2] 11 digit    [3] 12 digit');
+      console.log('  [4] Triple      [5] Quartet     [6] Mengandung angka...');
+      console.log('  [0] Hapus filter');
+      const f = (await ask('Pilih filter [0-6]: ')).trim();
+      if (f === '0') {
+        filter = null;
+        console.log(info('Filter dihapus.'));
+      } else if (f === '1') filter = { type: 'digits', value: 10 };
+      else if (f === '2') filter = { type: 'digits', value: 11 };
+      else if (f === '3') filter = { type: 'digits', value: 12 };
+      else if (f === '4') filter = { type: 'pattern', value: 'triple' };
+      else if (f === '5') filter = { type: 'pattern', value: 'quartet' };
+      else if (f === '6') {
+        const term = (await ask('Mengandung angka (misal 112233): ')).trim();
+        if (!term) { console.log(info('Dibatalkan.')); continue; }
+        if (!/^\d+$/.test(term)) { console.log(err('Hanya angka, tanpa spasi/simbol.')); continue; }
+        filter = { type: 'contains', value: term };
+      } else { console.log(err('Pilihan tidak valid.')); continue; }
+      if (filter) console.log(ok(`Filter aktif: ${filterLabel(filter)}.`));
+      page = 0;
+      ({ db, view, list, totalPages } = showTable());
+      continue;
+    }
     if (act === 'o') {
-      const sel = await ask('Pilih nomor urut [1-..], [Enter] batal: ');
+      const sel = await ask(`Pilih nomor urut [1-${view.length}], [Enter] batal: `);
       if (!sel) continue;
-      const picked = list[Number(sel) - 1];
+      const picked = view[Number(sel) - 1];
       if (!picked) { console.log(err('Pilihan tidak ada.')); continue; }
       console.log(paint('gray', 'Mengecek ketersediaan nomor ke server...'));
       let avail = null;
@@ -1540,7 +1615,7 @@ async function dbMenu(prov) {
         db = p.core.loadDb();
         db.numbers = db.numbers.filter((e) => e.number !== picked.number);
         p.core.saveDb(db);
-        ({ db, list } = showTable());
+        ({ db, view, list, totalPages } = showTable());
         if (!list.length) return;
         continue;
       }
@@ -1555,18 +1630,18 @@ async function dbMenu(prov) {
     if (act === 'h') {
       const raw = await ask('Nomor urut yang dihapus (boleh banyak, pisah pakai ";", misal 1;3;5) — [Enter] batal: ');
       if (!raw) continue;
-      const idxs = [...new Set(raw.split(';').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n >= 1 && n <= list.length))];
+      const idxs = [...new Set(raw.split(';').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n >= 1 && n <= view.length))];
       if (!idxs.length) { console.log(err('Tidak ada nomor urut yang valid.')); continue; }
-      console.log(`Akan dihapus: ${idxs.map((i) => list[i - 1].number).join(', ')}`);
+      console.log(`Akan dihapus: ${idxs.map((i) => view[i - 1].number).join(', ')}`);
       const conf = await askChoice('Yakin hapus? (ya/tidak): ', ['ya', 'tidak']);
       if (conf !== 'ya') { console.log(info('Dibatalkan.')); continue; }
-      const toDelete = new Set(idxs.map((i) => list[i - 1].number));
+      const toDelete = new Set(idxs.map((i) => view[i - 1].number));
       db = p.core.loadDb();
       const before = db.numbers.length;
       db.numbers = db.numbers.filter((e) => !toDelete.has(e.number));
       p.core.saveDb(db);
       console.log(ok(`${before - db.numbers.length} nomor dihapus dari database.`));
-      ({ db, list } = showTable());
+      ({ db, view, list, totalPages } = showTable());
       if (!list.length) return;
       continue;
     }
@@ -1587,11 +1662,11 @@ async function dbMenu(prov) {
       }
       p.core.saveDb(db);
       console.log(ok('Refresh selesai — nomor yang sudah tidak tersedia ditandai merah dan tidak bisa di-order.'));
-      ({ db, list } = showTable());
+      ({ db, view, list, totalPages } = showTable());
       if (!list.length) return;
       continue;
     }
-    console.log(err('Pilihan tidak valid. Pakai O / H / R / K.'));
+    console.log(err('Pilihan tidak valid. Pakai N / P / O / H / R / F / K.'));
   }
 }
 
