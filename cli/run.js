@@ -505,8 +505,16 @@ function getRl() {
   return rl;
 }
 function ask(q) {
-  getRl();
-  process.stdout.write(q);
+  const r = getRl();
+  // Prompt HARUS lewat readline (setPrompt + prompt), bukan
+  // process.stdout.write langsung. Kalau ditulis langsung, saat ukuran
+  // terminal berubah (tombol Back Android / minimize Termux), readline
+  // menggambar ulang baris input dengan prompt default-nya ("> " kosong)
+  // dan pertanyaan (mis. [O]/[H]/[R]/[K]) hilang dari layar — persis
+  // seperti yang terjadi di Termux 28 Nov 2026. Dengan setPrompt,
+  // resize justru menggambar ulang pertanyaan + jawaban yang sedang diketik.
+  r.setPrompt(q);
+  r.prompt();
   return new Promise((resolve) => {
     if (lineQueue.length) return resolve(lineQueue.shift().trim());
     if (stdinEnded) return resolve('');
@@ -573,6 +581,16 @@ async function select(items, opts = {}) {
   process.stdout.write('\n');
   draw(true);
   const totalLines = parts().length;
+  // Gambar ulang PENUH saat ukuran terminal berubah (tombol Back Android
+  // / minimize Termux mengubah tinggi terminal). Tanpa ini, hitungan
+  // "mundur N baris" (\x1b[N A) di bawah jadi salah karena posisi kursor
+  // tidak lagi cocok dengan layar — menu bisa tertimpa / hilang.
+  const onResize = () => {
+    console.clear();
+    process.stdout.write('\n');
+    draw(true);
+  };
+  process.stdout.on('resize', onResize);
   const result = await new Promise((resolve) => {
     const onKey = (str, key) => {
       if (key && key.ctrl && key.name === 'c') { cleanup(); resolve(null); return; }
@@ -599,6 +617,7 @@ async function select(items, opts = {}) {
     };
     const cleanup = () => {
       process.stdin.removeListener('keypress', onKey);
+      process.stdout.removeListener('resize', onResize);
       try { process.stdin.setRawMode(false); } catch { /* bukan TTY */ }
     };
     process.stdin.on('keypress', onKey);
