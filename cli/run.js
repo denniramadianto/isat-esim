@@ -1,19 +1,28 @@
 #!/usr/bin/env node
 /**
- * run.js — UI interaktif (menu + warna) untuk im3-esim-cli.
+ * run.js — UI interaktif v2 untuk IOH eSIM (Tri + IM3).
  *
  * Arsitektur yang dipakai di repo ini:
- *   im3-esim.js  = CORE ENGINE (API IM3 + subcommand). Dipakai bot Telegram.
+ *   im3-esim.js  = CORE ENGINE IM3 (API IM3 + subcommand). Dipakai bot Telegram.
+ *   tri-esim.js  = CORE ENGINE Tri (API Tri + subcommand). Pola sama seperti IM3.
  *   run.js       = UI TERMINAL (file ini). Menu, warna, input, riwayat.
- *   telegram.js  = (rencana) bot Telegram, juga memakai core — bukan file ini.
+ *   telegram.js  = bot Telegram pribadi, memakai core IM3 — bukan file ini.
+ *   shop.js      = bot toko, memakai core IM3 — bukan file ini.
  *
- * File ini TIDAK menduplikasi logika API: semua panggilan ke IM3 lewat
- * `require('./im3-esim.js')`. Yang ada di sini hanya tampilan, input,
- * generator nama/email random, dan pembacaan riwayat dari ./out/.
+ * File ini TIDAK menduplikasi logika API: semua panggilan ke server lewat
+ * core masing-masing provider. Yang ada di sini hanya tampilan, input,
+ * generator nama/email random, tabel, dan pembacaan riwayat dari ./out/.
+ *
+ * Menu utama (7 item, navigasi panah ↑/↓ + Enter, ketik angka 1-7 tetap
+ * berfungsi sebagai cadangan):
+ *   1. Quick Order — 2. Manual Order — 3. Hunt Nomor Cantik —
+ *   4. Database Nomor Cantik — 5. Riwayat Pesanan — 6. Ambil QR eSIM — 7. Exit
+ * Setiap menu 1-6 diawali PILIH PROVIDER (Tri / IM3) — wajib pilih.
  *
  * Cara pakai:
  *   node run.js            # buka menu
  *   node im3-esim.js       # sama — tanpa argumen langsung buka menu ini
+ *   node tri-esim.js       # sama
  *
  * Tanpa dependensi, Node >= 18.
  */
@@ -22,7 +31,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
-const core = require('./im3-esim.js');
+const zlib = require('node:zlib');
+const im3 = require('./im3-esim.js');
+const tri = require('./tri-esim.js');
 // Encoder QR (vendored, MIT — kazuhikoarase/qrcode-generator).
 // Tanpa npm install: file ini ikut di-commit di repo.
 const qrcode = require('./qrcode.js');
@@ -52,22 +63,96 @@ const ok = (s) => paint('green', '✅ ' + s);
 const err = (s) => paint('red', '❌ ' + s);
 const warn = (s) => paint('yellow', '⚠️  ' + s);
 const info = (s) => paint('cyan', 'ℹ️  ' + s);
-
-function line(char = '═', n = 52) {
-  console.log(paint('cyan', char.repeat(n)));
-}
-function banner() {
-  console.clear();
-  line();
-  console.log(paint('bold', paint('cyan', '   📱  ISAT eSIM  —  Order eSIM IM3 via Terminal')));
-  console.log(paint('gray', '   Paket • Nomor Cantik • QRIS • QR eSIM'));
-  line();
-}
-function section(title) {
-  console.log('\n' + paint('bold', paint('magenta', `── ${title} `)) + paint('magenta', '─'.repeat(Math.max(0, 44 - title.length))));
+function stripAnsi(s) {
+  return String(s).replace(/\x1b\[[0-9;]*m/g, '');
 }
 function rupiah(n) {
   return 'Rp' + Number(n).toLocaleString('id-ID');
+}
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// ---------------------------------------------------------------- header
+// Huruf balok untuk judul (definisi sama seperti preview di
+// ~/workspace/tri-esim/preview/make-preview.py).
+const BLOCK_LETTERS = {
+  I: ['██╗', '██║', '██║', '██║', '╚═╝'],
+  O: ['██████╗ ', '██╔═══██╗', '██║   ██║', '██║   ██║', '╚██████╔╝'],
+  H: ['██╗  ██╗', '██║  ██║', '███████║', '██╔══██║', '██║  ██║'],
+  e: ['███████╗', '██╔════╝', '█████╗  ', '██╔══╝  ', '███████╗'],
+  S: ['███████╗', '██╔════╝', '███████╗', '╚════██║', '███████║'],
+  M: ['███╗   ███╗', '████╗ ████║', '██╔████╔██║', '██║╚██╔╝██║', '██║ ╚═╝ ██║'],
+};
+function bannerRows(text) {
+  const rows = ['', '', '', '', ''];
+  let first = true;
+  for (const ch of text) {
+    if (ch === ' ') {
+      for (let i = 0; i < 5; i++) rows[i] += '   ';
+      continue;
+    }
+    const L = BLOCK_LETTERS[ch];
+    if (!L) continue;
+    const w = Math.max(...L.map((r) => r.length));
+    for (let i = 0; i < 5; i++) {
+      if (!first) rows[i] += ' ';
+      rows[i] += L[i].padEnd(w);
+    }
+    first = false;
+  }
+  return rows;
+}
+function showHeader() {
+  console.clear();
+  const art = bannerRows('IOH eSIM');
+  const sub = 'Order eSIM Tri & IM3  •  CLI v2.0';
+  const w = Math.max(...art.map((r) => r.length));
+  const pad = 2;
+  console.log(paint('cyan', '╔' + '═'.repeat(w + pad * 2) + '╗'));
+  for (const row of [...art, '', sub.padStart(Math.floor((w + sub.length) / 2)).padEnd(w)]) {
+    console.log(paint('cyan', '║') + ' '.repeat(pad) + paint('bold', paint('cyan', row.padEnd(w))) + ' '.repeat(pad) + paint('cyan', '║'));
+  }
+  console.log(paint('cyan', '╚' + '═'.repeat(w + pad * 2) + '╝'));
+}
+function section(title) {
+  console.log('\n' + paint('bold', paint('yellow', `── ${title} `)) + paint('yellow', '─'.repeat(Math.max(0, 44 - title.length))));
+}
+
+// ---------------------------------------------------------------- tabel
+// Tabel kolom rapi tanpa dependensi. Lebar kolom dihitung dari isi
+// (tanpa kode ANSI). maxWidth per kolom memotong isi panjang dengan ….
+function printTable(headers, rows, maxWidths) {
+  const cols = headers.length;
+  const trunc = (s, max) => {
+    const t = String(s ?? '');
+    if (!max || stripAnsi(t).length <= max) return t;
+    const plain = stripAnsi(t);
+    return plain.slice(0, Math.max(0, max - 1)) + '…';
+  };
+  const widths = headers.map((h, i) => {
+    const mw = maxWidths && maxWidths[i];
+    let w = stripAnsi(h).length;
+    for (const r of rows) w = Math.max(w, stripAnsi(trunc(r[i], mw)).length);
+    if (mw) w = Math.min(w, mw);
+    return w;
+  });
+  const padCell = (s, w) => {
+    const t = String(s ?? '');
+    return t + ' '.repeat(Math.max(0, w - stripAnsi(t).length));
+  };
+  const border = (l, m, r) => paint('gray', l + widths.map((w) => '─'.repeat(w + 2)).join(m) + r);
+  console.log(border('┌', '┬', '┐'));
+  console.log(paint('gray', '│') + ' ' +
+    headers.map((h, i) => paint('bold', paint('yellow', padCell(h, widths[i])))).join(paint('gray', ' │ ')) +
+    ' ' + paint('gray', '│'));
+  console.log(border('├', '┼', '┤'));
+  for (const row of rows) {
+    console.log(paint('gray', '│') + ' ' +
+      row.map((c, i) => padCell(trunc(c, maxWidths && maxWidths[i]), widths[i])).join(paint('gray', ' │ ')) +
+      ' ' + paint('gray', '│'));
+  }
+  console.log(border('└', '┴', '┘'));
 }
 
 // ---------------------------------------------------------------- QR terminal
@@ -112,7 +197,6 @@ function brailleLines(text) {
     const rr = r - quiet, cc = c - quiet;
     return rr >= 0 && rr < n && cc >= 0 && cc < n && qr.isDark(rr, cc);
   };
-  // bit tiap titik braille: (kolom, baris) -> bit
   const BIT = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
   const rows = [];
   for (let r = 0; r < total; r += 4) {
@@ -132,8 +216,7 @@ function brailleLines(text) {
 }
 // Tampilkan QR di terminal. Mengembalikan true bila QR tampil, false bila
 // terminal terlalu sempit — QR yang terpotong/ter-wrap TIDAK ditampilkan
-// karena kelihatan seperti QR tapi tidak bisa di-scan (itu yang terjadi
-// di Termux 56 kolom: QR 69 kolom ikut ter-wrap jadi rusak).
+// karena kelihatan seperti QR tapi tidak bisa di-scan.
 // Tangga adaptif: border putih besar (quiet 4) -> normal (2) -> hemat
 // (EC level L, modul lebih sedikit) -> border minimal (1) -> braille
 // (super ringkas, 1 karakter = 2x4 modul). Isi QR-nya tetap sama persis
@@ -168,8 +251,230 @@ function printQR(text, label) {
   console.log(paint('gray', '   Putar HP ke landscape / kecilkan font, atau scan file PNG-nya yang tersimpan di ./out/.'));
   return false;
 }
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
+
+// ------------------------------------------------- QR dari file PNG (Tri)
+// Tri TIDAK mengembalikan string QRIS mentah di respons create (`link`
+// kosong) — QRIS hanya ada sebagai gambar PNG (qr_link, base64).
+// Decoder PNG minimal tanpa dependensi (zlib bawaan Node): baca IHDR,
+// gabung IDAT, inflate, unfilter. Lalu deteksi grid modul QR-nya:
+// PNG server ukurannya 256x256 dengan modul ~3,95 px (hasil downscale),
+// jadi ukuran modul dihitung dari bounding box, bukan diasumsikan bulat.
+// Validasi: 3 finder pattern + timing pattern harus cocok.
+function decodePng(b64) {
+  const buf = Buffer.from(b64, 'base64');
+  if (buf.length < 8 || buf.readUInt32BE(0) !== 0x89504e47) throw new Error('bukan file PNG.');
+  let off = 8;
+  let width = 0, height = 0, bitDepth = 0, colorType = 0, interlace = 0;
+  let palette = null;
+  const idat = [];
+  while (off + 8 <= buf.length) {
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    const data = buf.subarray(off + 8, off + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+      interlace = data[12];
+    } else if (type === 'PLTE') {
+      palette = data;
+    } else if (type === 'IDAT') {
+      idat.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    off += 12 + len;
+  }
+  if (!width || !height) throw new Error('PNG tanpa IHDR.');
+  if (![1, 2, 4, 8].includes(bitDepth)) throw new Error(`PNG bit depth ${bitDepth} tidak didukung (harus 1/2/4/8).`);
+  if (interlace !== 0) throw new Error('PNG interlaced tidak didukung.');
+  const raw = zlib.inflateSync(Buffer.concat(idat));
+  // channel per piksel: 0=abu(1), 2=RGB(3), 3=palet(1), 4=abu+alpha(2), 6=RGBA(4)
+  const ch = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 }[colorType];
+  if (!ch) throw new Error(`PNG color type ${colorType} tidak didukung.`);
+  // byte per piksel untuk filter (minimal 1); baris bisa berisi piksel
+  // yang dikemas (bit depth 1/2/4: beberapa piksel per byte).
+  const bpp = Math.max(1, Math.floor((ch * bitDepth + 7) / 8));
+  const stride = Math.ceil((width * ch * bitDepth) / 8);
+  const rows = Buffer.alloc(width * height * 0 + height * stride);
+  let p = 0;
+  for (let y = 0; y < height; y++) {
+    const filter = raw[p++];
+    const row = raw.subarray(p, p + stride);
+    p += stride;
+    const out = rows.subarray(y * stride, (y + 1) * stride);
+    const prev = y > 0 ? rows.subarray((y - 1) * stride, y * stride) : null;
+    for (let x = 0; x < stride; x++) {
+      const a = x >= bpp ? out[x - bpp] : 0;
+      const b = prev ? prev[x] : 0;
+      const c = prev && x >= bpp ? prev[x - bpp] : 0;
+      let v = row[x];
+      if (filter === 1) v = (v + a) & 0xff;
+      else if (filter === 2) v = (v + b) & 0xff;
+      else if (filter === 3) v = (v + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) {
+        const pa = Math.abs(b - c), pb = Math.abs(a - c), pc = Math.abs(a + b - 2 * c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        v = (v + pr) & 0xff;
+      }
+      out[x] = v;
+    }
+  }
+  // Baca satu sample (bit depth 1/2/4/8, MSB dulu) dari baris yang sudah di-unfilter.
+  const maxVal = (1 << bitDepth) - 1;
+  const sample = (x, y, channel) => {
+    const bitPos = (x * ch + channel) * bitDepth;
+    const byte = rows[y * stride + (bitPos >> 3)];
+    const shift = 8 - bitDepth - (bitPos & 7);
+    return (byte >> shift) & maxVal;
+  };
+  // gelap = luminansi < 128 (palet/RGB/abu/alpha: gabung ke putih bila transparan)
+  const dark = (x, y) => {
+    let r, g, b, a = 255;
+    if (colorType === 0) { r = g = b = (sample(x, y, 0) * 255) / maxVal; }
+    else if (colorType === 2) {
+      r = (sample(x, y, 0) * 255) / maxVal;
+      g = (sample(x, y, 1) * 255) / maxVal;
+      b = (sample(x, y, 2) * 255) / maxVal;
+    } else if (colorType === 3) {
+      const pi = sample(x, y, 0) * 3;
+      r = palette[pi]; g = palette[pi + 1]; b = palette[pi + 2];
+    } else if (colorType === 4) {
+      r = g = b = (sample(x, y, 0) * 255) / maxVal;
+      a = (sample(x, y, 1) * 255) / maxVal;
+    } else {
+      r = (sample(x, y, 0) * 255) / maxVal;
+      g = (sample(x, y, 1) * 255) / maxVal;
+      b = (sample(x, y, 2) * 255) / maxVal;
+      a = (sample(x, y, 3) * 255) / maxVal;
+    }
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    const eff = a < 128 ? 255 : lum; // transparan = putih
+    return eff < 128;
+  };
+  return { width, height, dark };
+}
+
+function qrModulesFromPng(b64) {
+  const { width, height, dark } = decodePng(b64);
+  let minx = width, maxx = -1, miny = height, maxy = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (dark(x, y)) {
+        if (x < minx) minx = x;
+        if (x > maxx) maxx = x;
+        if (y < miny) miny = y;
+        if (y > maxy) maxy = y;
+      }
+    }
+  }
+  if (maxx < 0) return null;
+  const spanW = maxx - minx + 1;
+  const spanH = maxy - miny + 1;
+  const finderOk = (m, ox, oy) => {
+    for (let i = 0; i < 7; i++) {
+      for (let j = 0; j < 7; j++) {
+        const edge = i === 0 || i === 6 || j === 0 || j === 6;
+        const center = i >= 2 && i <= 4 && j >= 2 && j <= 4;
+        if (m(ox + i, oy + j) !== (edge || center)) return false;
+      }
+    }
+    return true;
+  };
+  for (let N = 21; N <= 177; N += 4) {
+    const mw = spanW / N;
+    const mh = spanH / N;
+    if (mw < 2 || mw > 20 || mh < 2 || mh > 20) continue;
+    const m = (i, j) => dark(
+      Math.round(minx + (i + 0.5) * mw),
+      Math.round(miny + (j + 0.5) * mh),
+    );
+    if (!finderOk(m, 0, 0) || !finderOk(m, N - 7, 0) || !finderOk(m, 0, N - 7)) continue;
+    let timing = true;
+    for (let k = 0; k < N - 16; k++) {
+      if (m(8 + k, 6) !== (k % 2 === 0)) { timing = false; break; }
+    }
+    if (!timing) continue;
+    const modules = [];
+    for (let j = 0; j < N; j++) {
+      const row = [];
+      for (let i = 0; i < N; i++) row.push(m(i, j));
+      modules.push(row);
+    }
+    return { size: N, modules };
+  }
+  return null;
+}
+
+// Render grid modul QR (hasil decode PNG) sebagai half-block / braille,
+// tangga adaptif sama seperti printQR.
+function printQRFromPng(b64, label) {
+  const cols = process.stdout.columns || 80;
+  let grid = null;
+  try {
+    grid = qrModulesFromPng(b64);
+  } catch (e) {
+    console.log('\n' + warn(`QR PNG tidak bisa dibaca (${e.message}) — scan file PNG-nya saja.`));
+    return false;
+  }
+  if (!grid) {
+    console.log('\n' + warn('QR PNG tidak dikenali sebagai QR — scan file PNG-nya saja.'));
+    return false;
+  }
+  const { size: n, modules } = grid;
+  const halfBlock = (quiet) => {
+    const total = n + quiet * 2;
+    const rows = [];
+    for (let r = 0; r < total; r += 2) {
+      let line = '';
+      for (let c = 0; c < total; c++) {
+        const top = r - quiet >= 0 && r - quiet < n && c - quiet >= 0 && c - quiet < n ? modules[r - quiet][c - quiet] : false;
+        const bot = r + 1 - quiet >= 0 && r + 1 - quiet < n && c - quiet >= 0 && c - quiet < n ? modules[r + 1 - quiet][c - quiet] : false;
+        line += top && bot ? '█' : top ? '▀' : bot ? '▄' : ' ';
+      }
+      rows.push(line);
+    }
+    return { lines: rows, width: total };
+  };
+  const braille = () => {
+    const quiet = 2;
+    const total = n + quiet * 2;
+    const BIT = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+    const rows = [];
+    for (let r = 0; r < total; r += 4) {
+      let line = '';
+      for (let c = 0; c < total; c += 2) {
+        let code = 0;
+        for (let dy = 0; dy < 4; dy++) {
+          for (let dx = 0; dx < 2; dx++) {
+            const rr = r + dy - quiet, cc = c + dx - quiet;
+            if (rr >= 0 && rr < n && cc >= 0 && cc < n && modules[rr][cc]) code |= BIT[dy][dx];
+          }
+        }
+        line += String.fromCharCode(0x2800 + code);
+      }
+      rows.push(line);
+    }
+    return { lines: rows, width: Math.ceil(total / 2) };
+  };
+  for (const quiet of [4, 2, 1]) {
+    const v = halfBlock(quiet);
+    if (v.width <= cols) {
+      console.log('\n' + paint('bold', `📷 ${label} — scan dari layar ini:${quiet === 4 ? '' : ' (mode ringkas, supaya muat di layar)'}`));
+      for (const line of v.lines) console.log('\x1b[47m\x1b[30m' + line + '\x1b[0m');
+      return true;
+    }
+  }
+  const b = braille();
+  if (b.width <= cols) {
+    console.log('\n' + paint('bold', `📷 ${label} — scan dari layar ini: (mode super ringkas, braille — kalau gagal scan, buka file PNG di ./out/)`));
+    for (const line of b.lines) console.log('\x1b[47m\x1b[30m' + line + '\x1b[0m');
+    return true;
+  }
+  console.log('\n' + warn(`Terminal terlalu sempit (${cols} kolom) untuk menampilkan QR ini — QR tidak ditampilkan supaya tidak rusak.`));
+  console.log(paint('gray', '   Putar HP ke landscape / kecilkan font, atau scan file PNG-nya yang tersimpan di ./out/.'));
+  return false;
 }
 
 // ---------------------------------------------------------------- input
@@ -182,6 +487,7 @@ let rl = null;
 let lineQueue = [];
 let lineWaiters = [];
 let stdinEnded = false;
+let rlSuspended = false; // true saat picker panah menutup rl sementara
 function getRl() {
   if (!rl) {
     rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -190,6 +496,8 @@ function getRl() {
       else lineQueue.push(line);
     });
     rl.on('close', () => {
+      // Tutup sementara untuk picker panah BUKAN akhir input.
+      if (rlSuspended) return;
       stdinEnded = true;
       while (lineWaiters.length) lineWaiters.shift()('');
     });
@@ -212,6 +520,92 @@ async function askChoice(q, valid) {
     if (!valid || valid.includes(a)) return a;
     console.log(err(`Pilihan tidak valid. Pilih: ${valid.join(', ')}`));
   }
+}
+
+// ------------------------------------------------- pilih pakai panah
+// Menu navigasi panah (↑/↓ + Enter) + ketik angka sebagai cadangan.
+// Di terminal asli (Termux): raw mode, kursor hijau ▶, angka langsung pilih.
+// Bila stdin/stdout bukan TTY (pipe/file): fallback tanya nomor via ask().
+// Mengembalikan index (0-based) atau null bila batal (Esc / Ctrl+C / EOF).
+// readline ditutup sementara selama raw mode supaya keypress tidak bocor
+// ke antrean baris — setelah selesai, rl dibuat ulang di ask() berikut.
+readline.emitKeypressEvents(process.stdin);
+async function select(items, opts = {}) {
+  const title = opts.title || '';
+  const hint = opts.hint || '↑/↓ pilih  •  Enter konfirmasi  •  atau ketik angka';
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    if (title) console.log('\n' + paint('bold', paint('yellow', title)));
+    items.forEach((it, i) => console.log(`  ${paint('cyan', String(i + 1) + '.')} ${it}`));
+    for (;;) {
+      if (stdinEnded && !lineQueue.length) return null;
+      const a = await ask(`\nPilih [1-${items.length}] (wajib): `);
+      if (a === '') { console.log(err('Wajib pilih — masukkan angka.')); continue; }
+      const n = Number(a);
+      if (Number.isInteger(n) && n >= 1 && n <= items.length) return n - 1;
+      console.log(err(`Pilihan tidak valid. Pilih 1-${items.length}.`));
+    }
+  }
+  // --- mode TTY: raw mode + keypress ---
+  // rl.close() membuat stdin PAUSE — tanpa resume(), stream tidak
+  // mengalir, event 'keypress' tidak pernah datang DAN event loop
+  // kosong sehingga proses langsung keluar sendiri (teramati di uji pty).
+  if (rl) { rlSuspended = true; rl.close(); rl = null; }
+  process.stdin.resume();
+  let idx = opts.default || 0;
+  const parts = () => {
+    const out = [];
+    if (title) out.push(paint('bold', paint('yellow', title)));
+    items.forEach((it, i) => {
+      const cursor = i === idx ? paint('green', '▶ ') : '  ';
+      const num = paint('cyan', String(i + 1) + '. ');
+      out.push(cursor + num + (i === idx ? paint('bold', it) : it));
+    });
+    out.push(paint('gray', '  ' + hint));
+    return out;
+  };
+  const draw = (first) => {
+    const lines = parts();
+    if (!first) process.stdout.write(`\x1b[${lines.length}A`);
+    for (const line of lines) {
+      process.stdout.write('\x1b[2K' + line + '\n');
+    }
+  };
+  process.stdout.write('\n');
+  draw(true);
+  const totalLines = parts().length;
+  const result = await new Promise((resolve) => {
+    const onKey = (str, key) => {
+      if (key && key.ctrl && key.name === 'c') { cleanup(); resolve(null); return; }
+      const name = key ? key.name : '';
+      if (name === 'up') {
+        idx = (idx - 1 + items.length) % items.length;
+        process.stdout.write(`\x1b[${totalLines}A`);
+        for (const line of parts()) process.stdout.write('\x1b[2K' + line + '\n');
+        return;
+      }
+      if (name === 'down') {
+        idx = (idx + 1) % items.length;
+        process.stdout.write(`\x1b[${totalLines}A`);
+        for (const line of parts()) process.stdout.write('\x1b[2K' + line + '\n');
+        return;
+      }
+      if (name === 'return' || name === 'enter' || str === '\r' || str === '\n') { cleanup(); resolve(idx); return; }
+      if (name === 'escape') { cleanup(); resolve(null); return; }
+      if (str && /^[1-9]$/.test(str)) {
+        const n = Number(str);
+        if (n >= 1 && n <= items.length) { cleanup(); resolve(n - 1); return; }
+      }
+      // tombol lain diabaikan
+    };
+    const cleanup = () => {
+      process.stdin.removeListener('keypress', onKey);
+      try { process.stdin.setRawMode(false); } catch { /* bukan TTY */ }
+    };
+    process.stdin.on('keypress', onKey);
+    try { process.stdin.setRawMode(true); } catch { /* bukan TTY */ }
+  });
+  rlSuspended = false;
+  return result;
 }
 
 // ------------------------------------------------- nama & email random
@@ -240,7 +634,7 @@ function randomEmail(name) {
   return `${prefix}@sir.my.id`;
 }
 
-// ---------------------------------------------------------------- util
+// ---------------------------------------------------------------- util file
 function saveB64Png(b64, filename) {
   fs.mkdirSync(OUT_DIR, { recursive: true });
   const file = path.join(OUT_DIR, filename);
@@ -274,17 +668,18 @@ function expiryDate(orderDate) {
   return new Date(d.getTime() + ESIM_VALID_DAYS * 24 * 60 * 60 * 1000);
 }
 // Simpan hasil eSIM ke folder hasil/ dengan NAMA FILE SAMA:
-//   hasil/esim-<order_id>.png  (QR eSIM)
-//   hasil/esim-<order_id>.txt  (data eSIM: nomor, paket, tanggal, expired, kode aktivasi)
-function saveEsimResult({ orderId, orderNumber, packageName, orderDate, activationCode, qrCode }) {
+//   hasil/esim-<order_id>.png  (QR eSIM) — IM3
+//   hasil/esim-tri-<order_id>.png — Tri
+//   hasil/esim[-tri]-<order_id>.txt  (data eSIM: nomor, paket, tanggal, expired, kode aktivasi)
+function saveEsimResult({ providerLabel, filePrefix, orderId, orderNumber, packageName, orderDate, activationCode, qrCode }) {
   fs.mkdirSync(HASIL_DIR, { recursive: true });
-  const base = `esim-${orderId}`;
+  const base = `${filePrefix}${orderId}`;
   const pngFile = path.join(HASIL_DIR, `${base}.png`);
   fs.writeFileSync(pngFile, Buffer.from(qrCode, 'base64'));
   const made = parseOrderDate(orderDate);
   const exp = expiryDate(orderDate);
   const txt = [
-    'eSIM IM3 — data aktivasi',
+    `eSIM ${providerLabel} — data aktivasi`,
     '=========================',
     `Nomor          : ${orderNumber || '-'}`,
     `Paket          : ${packageName || '-'}`,
@@ -308,13 +703,40 @@ function showEsimDates(orderDate) {
   console.log(`   ${paint('bold', 'Tanggal order  :')} ${orderDate || '-'}`);
   console.log(`   ${paint('bold', 'Berlaku sampai :')} ${exp ? fmtDateWIB(exp) + ' (45 hari)' : '±45 hari dari tanggal order'}`);
 }
-function readHistory() {
+
+// ------------------------------------------------- provider
+// Satu bentuk untuk dua provider. Perbedaan API-nya disembunyikan di
+// adapter di bawah (getNumbers, createOrderFor, fetchEsimFor, ...),
+// supaya menu tidak perlu tahu bedanya IM3 vs Tri.
+const PROV = {
+  im3: {
+    key: 'im3', label: 'IM3', core: im3, defaultPkg: 4324,
+    orderPrefix: 'order-', hasilPrefix: 'esim-', qrisPrefix: 'qris-',
+    dbLabel: 'db/nomorcantik.json',
+  },
+  tri: {
+    key: 'tri', label: 'Tri', core: tri, defaultPkg: 14,
+    orderPrefix: 'order-tri-', hasilPrefix: 'esim-tri-', qrisPrefix: 'qris-tri-',
+    dbLabel: 'db/nomorcantik-tri.json',
+  },
+};
+function orderFileName(prov, orderId) {
+  return `${PROV[prov].orderPrefix}${orderId}.json`;
+}
+function readHistory(prov) {
   if (!fs.existsSync(OUT_DIR)) return [];
+  const p = PROV[prov];
   return fs.readdirSync(OUT_DIR)
-    .filter((f) => f.startsWith('order-') && f.endsWith('.json'))
+    .filter((f) => {
+      if (prov === 'tri') return f.startsWith('order-tri-') && f.endsWith('.json');
+      return f.startsWith('order-') && !f.startsWith('order-tri-') && f.endsWith('.json');
+    })
     .map((f) => {
-      try { return JSON.parse(fs.readFileSync(path.join(OUT_DIR, f), 'utf8')); }
-      catch { return null; }
+      try {
+        const o = JSON.parse(fs.readFileSync(path.join(OUT_DIR, f), 'utf8'));
+        o._file = f;
+        return o;
+      } catch { return null; }
     })
     .filter(Boolean)
     .sort((a, b) => String(b.order_date || '').localeCompare(String(a.order_date || '')));
@@ -325,12 +747,18 @@ function statusLabel(s) {
   if (s === 21) return paint('red', 'QRIS kedaluwarsa');
   return paint('gray', `status=${s}`);
 }
+function statusText(s) {
+  if (s === 3) return 'PAID';
+  if (s === 2) return 'Menunggu bayar';
+  if (s === 21) return 'QRIS kedaluwarsa';
+  return `status=${s}`;
+}
 // Status bayar sebuah order tersimpan: pakai yang tersimpan di JSON bila
 // ada (ditulis watchOrder saat PAID), kalau tidak cek langsung ke server.
-async function resolveOrderStatus(o) {
+async function resolveOrderStatus(prov, o) {
   if (o.payment_status === 3) return 3;
   try {
-    const res = await core.paycheck(o.order_id);
+    const res = await PROV[prov].core.paycheck(o.order_id);
     return res.status;
   } catch {
     return o.payment_status || 0;
@@ -338,8 +766,7 @@ async function resolveOrderStatus(o) {
 }
 // QRIS berlaku 10 menit dari tanggal order — lewat dari itu, order yang
 // belum dibayar sudah kedaluwarsa dan tidak akan pernah punya QR eSIM.
-// Server sendiri mengembalikan status 21 untuk order yang kedaluwarsa
-// (teramati di Riwayat Pembayaran, 15 Nov 2026).
+// Server sendiri mengembalikan status 21 untuk order yang kedaluwarsa.
 function isExpiredUnpaid(o, status) {
   if (status === 3) return false;
   if (status === 21) return true;
@@ -349,9 +776,9 @@ function isExpiredUnpaid(o, status) {
 }
 // Catat status PAID ke file order-*.json supaya menu lain tidak perlu
 // cek server terus untuk order yang sama.
-function markOrderPaid(orderId) {
+function markOrderPaid(prov, orderId) {
   try {
-    const jf = path.join(OUT_DIR, `order-${orderId}.json`);
+    const jf = path.join(OUT_DIR, orderFileName(prov, orderId));
     if (!fs.existsSync(jf)) return;
     const j = JSON.parse(fs.readFileSync(jf, 'utf8'));
     j.payment_status = 3;
@@ -359,11 +786,145 @@ function markOrderPaid(orderId) {
     fs.writeFileSync(jf, JSON.stringify(j, null, 2) + '\n');
   } catch { /* abaikan — status tetap bisa dicek live */ }
 }
-async function fetchEsimWithRetry(orderCode) {
-  // esim/status: 1 = In-Progress (sudah paid, QR masih disiapkan),
-  // 2 = Success. Coba lagi sampai QR siap (maks ~2 menit).
+// Tandai order sudah di-scan (dari menu Ambil QR eSIM).
+function markOrderScanned(prov, orderId) {
+  try {
+    const jf = path.join(OUT_DIR, orderFileName(prov, orderId));
+    if (!fs.existsSync(jf)) return false;
+    const j = JSON.parse(fs.readFileSync(jf, 'utf8'));
+    j.scanned = true;
+    j.scanned_at = new Date().toISOString();
+    fs.writeFileSync(jf, JSON.stringify(j, null, 2) + '\n');
+    return true;
+  } catch { return false; }
+}
+// Hapus data order: file order di out/ + QR QRIS di out/ + file hasil
+// di hasil/ (txt + PNG eSIM). Mengembalikan daftar file yang terhapus.
+function deleteOrder(prov, o) {
+  const p = PROV[prov];
+  const removed = [];
+  const candidates = [
+    path.join(OUT_DIR, orderFileName(prov, o.order_id)),
+    path.join(OUT_DIR, `${p.qrisPrefix}${o.order_id}.png`),
+    path.join(HASIL_DIR, `${p.hasilPrefix}${o.order_id}.png`),
+    path.join(HASIL_DIR, `${p.hasilPrefix}${o.order_id}.txt`),
+  ];
+  for (const f of candidates) {
+    try {
+      if (fs.existsSync(f)) { fs.unlinkSync(f); removed.push(f); }
+    } catch { /* abaikan */ }
+  }
+  return removed;
+}
+
+// ------------------------------------------------- adapter nomor & order
+async function getNumbers(prov, pkgId, search) {
+  if (prov === 'im3') {
+    const all = [];
+    for (const c of ['reg', 'platinum', 'gold', 'silver']) {
+      all.push(...await im3.listNumbers(pkgId, c, search));
+    }
+    return all;
+  }
+  return tri.listNumbers(pkgId, search);
+}
+
+// Ambil satu nomor acak yang tersedia: 1 batch, acak urutan, cek
+// satu-satu sampai ketemu yang available (maks 8 cek per batch).
+async function pickRandomNumber(prov, pkg) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const all = await getNumbers(prov, pkg.id, '');
+    for (let i = all.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [all[i], all[j]] = [all[j], all[i]];
+    }
+    for (const cand of all.slice(0, 8)) {
+      try {
+        if (prov === 'im3') {
+          const r = await im3.checkNumber(cand.id);
+          if (r && r.available !== false) return cand;
+        } else {
+          const r = await tri.checkNumber(cand.number, 1);
+          if (r && r.available !== false) return cand;
+        }
+      } catch { /* lanjut ke kandidat berikut */ }
+    }
+  }
+  return null;
+}
+
+// Cek ketersediaan nomor terpilih sebelum create.
+// IM3: POST /api/number/status/{id} (pasti). Tri: pencarian terms=
+// (ketemu = tersedia; tidak ketemu = kemungkinan sudah tidak tersedia).
+async function checkAvailability(prov, chosen) {
+  if (prov === 'im3') return im3.checkNumber(chosen.id);
+  return tri.checkNumber(chosen.number);
+}
+
+// Buat order QRIS nyata. Mengembalikan result ternormalisasi +
+// qris_b64 (base64 PNG QRIS; Tri) untuk ditampilkan di terminal.
+// Lempar error apa adanya bila server menolak (misal Tri 40011
+// "number already taken" — nomor sudah diambil orang lain).
+async function createOrderFor(prov, { pkg, chosen, name, email, phone }) {
+  if (prov === 'im3') {
+    const created = await im3.createOrder({
+      numberId: chosen.id, name, phone, email, packageId: pkg.id,
+    });
+    const detail = await im3.orderDetail(decodeURIComponent(created.order_code));
+    const result = {
+      provider: 'im3',
+      order_id: detail.order_code,
+      order_number: detail.order_number,
+      package_name: detail.package_name,
+      total_price: detail.total_price,
+      order_code: decodeURIComponent(created.order_code),
+      order_date: created.order_date,
+      expire_minutes: created.expire,
+      qris_raw: created.link,
+      qris_b64: null,
+    };
+    result.qris_png = saveB64Png(created.qr_link, `qris-${result.order_id}.png`);
+    saveJson(result, `order-${result.order_id}.json`);
+    return result;
+  }
+  const created = await tri.createOrder({
+    msisdn: chosen.msisdn, name, phone, email, packageId: pkg.id,
+  });
+  const detail = await tri.orderDetail(created.order_code, email);
+  const result = {
+    provider: 'tri',
+    order_id: detail.order_code,
+    order_number: detail.order_number,
+    package_name: detail.package_name,
+    total_price: detail.total_price,
+    order_code: created.order_code_decoded,
+    order_date: created.date, // Tri: field-nya `date`
+    expire_minutes: created.expire,
+    qris_raw: created.link || '', // Tri: `link` kosong — QRIS hanya PNG
+    qris_b64: created.qr_link || null,
+  };
+  result.qris_png = saveB64Png(created.qr_link, `qris-tri-${result.order_id}.png`);
+  saveJson(result, `order-tri-${result.order_id}.json`);
+  return result;
+}
+
+// Ambil QR eSIM dengan retry. IM3: esimStatus(order_code token).
+// Tri: esimStatus(order_id numerik). Error jaringan ikut di-retry
+// (bukan langsung gagal).
+async function fetchEsimFor(prov, o) {
+  const core = PROV[prov].core;
+  const key = prov === 'im3' ? o.order_code : o.order_id;
+  let lastErr = null;
   for (let i = 1; i <= ESIM_MAX_TRIES; i++) {
-    const res = await core.esimStatus(orderCode);
+    let res;
+    try {
+      res = await core.esimStatus(key);
+    } catch (e) {
+      lastErr = e;
+      console.log(paint('yellow', `   Gagal hubungi server (percobaan ${i}/${ESIM_MAX_TRIES}): ${String(e.message || e).split('\n')[0]} — coba lagi...`));
+      if (i < ESIM_MAX_TRIES) await sleep(ESIM_RETRY_SECONDS * 1000);
+      continue;
+    }
     if (res.status === 2 && res.qrCode) return res;
     if (res.status === 1) {
       console.log(paint('yellow', `   QR eSIM masih disiapkan server (In-Progress), coba lagi ${i}/${ESIM_MAX_TRIES}...`));
@@ -372,34 +933,61 @@ async function fetchEsimWithRetry(orderCode) {
     }
     throw new Error(`QR eSIM belum tersedia: ${JSON.stringify(res).slice(0, 300)}`);
   }
-  throw new Error('QR eSIM belum tersedia setelah menunggu ~2 menit. Coba lagi lewat menu "Ambil QR eSIM".');
+  throw new Error('QR eSIM belum tersedia setelah menunggu ~2 menit. Coba lagi lewat menu "Ambil QR eSIM".' +
+    (lastErr ? ` (terakhir: ${String(lastErr.message || lastErr).split('\n')[0]})` : ''));
 }
 
-async function watchOrder(orderId, orderCode, meta = {}) {
+// Tampilkan QR eSIM yang baru didapat + simpan ke hasil/.
+function showEsimResult(prov, o, esim, orderDate) {
+  const p = PROV[prov];
+  const file = saveB64Png(esim.qrCode, `${p.hasilPrefix}${Date.now()}.png`);
+  console.log('\n' + ok('QR eSIM didapat:'));
+  printQR(esim.activation_code, 'QR eSIM');
+  console.log(`   ${paint('bold', 'QR PNG          :')} ${file}`);
+  if (o.order_number) console.log(`   ${paint('bold', 'Nomor           :')} ${o.order_number} — ${o.package_name || ''}`);
+  showEsimDates(orderDate);
+  console.log(`   ${paint('bold', 'Activation code :')} ${esim.activation_code}`);
+  const saved = saveEsimResult({
+    providerLabel: p.label, filePrefix: p.hasilPrefix,
+    orderId: o.order_id, orderNumber: o.order_number, packageName: o.package_name,
+    orderDate, activationCode: esim.activation_code, qrCode: esim.qrCode,
+  });
+  console.log(`   ${paint('bold', 'Hasil tersimpan :')} ${saved.txtFile}`);
+  console.log(`                     ${saved.pngFile}`);
+  console.log(paint('yellow', '   (kode ini rahasia — jangan disebar)'));
+  return saved;
+}
+
+// Tampilkan QRIS hasil create: IM3 dari string mentah, Tri dari PNG
+// (decode PNG -> grid modul -> gambar terminal).
+function showQris(prov, result, label) {
+  if (prov === 'im3' && result.qris_raw) {
+    const shown = printQR(result.qris_raw, label);
+    if (!shown) console.log(paint('bold', `   Scan file PNG-nya: ${result.qris_png}`));
+    console.log(paint('gray', `   QRIS raw: ${result.qris_raw}`));
+    return;
+  }
+  if (prov === 'tri' && result.qris_b64) {
+    const shown = printQRFromPng(result.qris_b64, label);
+    if (!shown) console.log(paint('bold', `   Scan file PNG-nya: ${result.qris_png}`));
+    return;
+  }
+  console.log(warn('QRIS tidak bisa ditampilkan di terminal — scan file PNG-nya:'));
+  console.log(paint('bold', `   ${result.qris_png}`));
+}
+
+async function watchOrder(prov, orderId, orderCode, meta = {}) {
   const deadline = Date.now() + 10 * 60 * 1000; // QRIS 10 menit
   console.log(paint('cyan', `\nPolling status order ${orderId} tiap ${POLL_SECONDS} detik (maks ~10 menit)...`));
   for (;;) {
-    const res = await core.paycheck(orderId);
+    const res = await PROV[prov].core.paycheck(orderId);
     const now = new Date().toLocaleTimeString('id-ID');
     if (res.status === 3) {
       console.log(paint('green', `[${now}] PAID. Mengambil QR eSIM...`));
-      const esim = await fetchEsimWithRetry(orderCode);
-      const file = saveB64Png(esim.qrCode, `esim-${Date.now()}.png`);
-      console.log('\n' + ok('QR eSIM didapat:'));
-      printQR(esim.activation_code, 'QR eSIM');
-      console.log(`   ${paint('bold', 'QR PNG          :')} ${file}`);
-      if (meta.orderNumber) console.log(`   ${paint('bold', 'Nomor           :')} ${meta.orderNumber} — ${meta.packageName || ''}`);
-      showEsimDates(meta.orderDate);
-      console.log(`   ${paint('bold', 'Activation code :')} ${esim.activation_code}`);
-      const saved = saveEsimResult({
-        orderId, orderNumber: meta.orderNumber, packageName: meta.packageName,
-        orderDate: meta.orderDate, activationCode: esim.activation_code, qrCode: esim.qrCode,
-      });
-      console.log(`   ${paint('bold', 'Hasil tersimpan :')} ${saved.txtFile}`);
-      console.log(`                     ${saved.pngFile}`);
-      console.log(paint('yellow', '   (kode ini rahasia — jangan disebar)'));
-      markOrderPaid(orderId);
-      return { paid: true, qr_png: file, activation_code: esim.activation_code, ...saved };
+      const esim = await fetchEsimFor(prov, { order_id: orderId, order_code: orderCode, ...meta });
+      showEsimResult(prov, { order_id: orderId, ...meta }, esim, meta.orderDate);
+      markOrderPaid(prov, orderId);
+      return { paid: true, qr_png: null, activation_code: esim.activation_code };
     }
     console.log(`[${now}] status=${res.status} (menunggu bayar)...`);
     if (Date.now() > deadline) {
@@ -410,113 +998,143 @@ async function watchOrder(orderId, orderCode, meta = {}) {
 }
 
 // ---------------------------------------------------------------- menu
-async function pickPackage() {
-  section('Pilih Paket');
-  const pkgs = await core.listPackages();
-  pkgs.forEach((p, i) => {
-    const disc = p.old_price ? paint('gray', ` (coret ${rupiah(p.old_price)})`) : '';
-    console.log(`  ${paint('cyan', String(i + 1) + '.')} [${p.id}] ${paint('bold', p.name)} — ${paint('green', rupiah(p.price))}${disc}`);
+// Pilih provider — WAJIB pilih, tanyakan terus sampai valid.
+// select() sudah mengulang bila input salah (mode ketik angka); di mode
+// panah, Enter selalu menghasilkan pilihan yang valid.
+async function pickProvider() {
+  const idx = await select(['Tri', 'IM3'], {
+    title: 'Pilih Provider  (wajib)',
+    hint: '↑/↓ pilih  •  Enter konfirmasi',
   });
-  const pick = await ask('\nPilih paket [1-9, default 1]: ');
-  return pkgs[Number(pick || 1) - 1] || pkgs[0];
+  if (idx === null) return null;
+  return idx === 0 ? 'tri' : 'im3';
 }
 
-// Cari nomor manual: tampilkan daftar, pilih satu. null = batal.
-async function manualPick(pkg) {
+async function pickPackage(prov) {
+  const p = PROV[prov];
+  section(`Pilih Paket — ${p.label}`);
+  const pkgs = await p.core.listPackages();
+  const idx = await select(
+    pkgs.map((x) => `[${x.id}] ${x.name} — ${rupiah(x.price)}`),
+    { title: `Paket eSIM ${p.label}`, hint: '↑/↓ pilih  •  Enter konfirmasi  •  atau ketik angka' },
+  );
+  if (idx === null) return null;
+  return pkgs[idx];
+}
+
+// Cari nomor manual: tampilkan tabel, pilih satu. null = batal.
+// Enter = nomor 1, ketik angka = pilih nomor itu, X = batal, S = cari lagi.
+async function manualPick(prov, pkg) {
   for (;;) {
     const search = await ask('Cari digit nomor (min 3, Enter = acak): ');
     if (search && search.length < 3) { console.log(err('Minimal 3 digit.')); continue; }
-    const all = [];
-    for (const c of ['reg', 'platinum', 'gold', 'silver']) {
-      all.push(...await core.listNumbers(pkg.id, c, search));
-    }
+    const all = await getNumbers(prov, pkg.id, search);
     if (!all.length) { console.log(warn('Tidak ada nomor — coba digit lain.')); continue; }
-    all.forEach((n, i) => {
-      console.log(`  ${paint('cyan', String(i + 1) + '.')} ${paint('bold', n.number)}  [${n.label}] id=${n.id}`);
-    });
-    const sel = await ask('Pilih nomor [1-..], "r" acak lagi, "s" cari lagi, "batal" kembali: ');
-    if (sel.toLowerCase() === 'batal') return null;
-    if (sel.toLowerCase() === 'r' || sel.toLowerCase() === 's') continue;
+    console.log('');
+    printTable(['No', 'Nomor', 'Digit', 'Label'],
+      all.map((n, i) => [String(i + 1), paint('bold', n.number), String(n.number.length), n.label || '']));
+    const sel = await ask('\nPilih: [Enter] = nomor 1, ketik angka = pilih nomor itu, X = batal, S = cari lagi: ');
+    const s = sel.toLowerCase();
+    if (s === 'x') return null;
+    if (s === 's') continue;
+    if (sel === '') return all[0];
     const chosen = all[Number(sel) - 1];
     if (!chosen) { console.log(err('Pilihan tidak ada.')); continue; }
     return chosen;
   }
 }
 
-// Pilih nomor (manual / hunt) + KONFIRMASI sebelum lanjut order.
-// Mengembalikan nomor terpilih, atau null bila batal.
-async function pickNumber(pkg) {
-  section('Pilih Nomor');
-  console.log(`Paket: ${paint('bold', pkg.name)} — ${paint('green', rupiah(pkg.price))}`);
-  let mode = await askChoice('Cari nomor: [1] manual, [2] auto hunt nomor cantik: ', ['1', '2', '']);
+// Auto hunt berkriteria. Kalau percobaan habis tanpa ketemu, ULANG dari
+// pertanyaan kriteria nomor. Kalau ketemu: Enter = nomor 1, angka = pilih
+// nomor itu, X = batal, S = cari lagi (kriteria sama).
+async function autoHuntPick(prov, pkg) {
   for (;;) {
-    let chosen = null;
-    if (mode === '2') chosen = await huntFlow(pkg);
-    else chosen = await manualPick(pkg);
-    if (!chosen) {
-      const next = await askChoice('Nomor belum dipilih. [1] cari manual, [2] auto hunt, [0] batal kembali: ', ['1', '2', '0']);
-      if (next === '0') return null;
-      mode = next;
+    const digits = await ask('Jumlah digit (misal 12, atau 10,11,12 — Enter = apa saja): ');
+    const prefix = await ask('Prefix (misal 0896,0899 — Enter = apa saja): ');
+    const contains = await ask('Harus mengandung digit (misal 4444 — Enter = tidak ada): ');
+    const ends = await ask('Harus berakhir dengan (misal 123 — Enter = tidak ada): ');
+    const maxA = await ask('Jumlah percobaan [default 50]: ');
+    const crit = {
+      digits: new Set(digits.split(',').map((s) => Number(s.trim())).filter((n) => n > 0)),
+      prefixes: prefix.split(',').map((s) => s.trim()).filter(Boolean),
+      contains: contains.trim(),
+      ends: ends.trim(),
+    };
+    const label = [
+      crit.digits.size ? `digit: ${[...crit.digits].sort().join('/')}` : '',
+      crit.prefixes.length ? `prefix: ${crit.prefixes.join(', ')}` : '',
+      crit.contains ? `mengandung: ${crit.contains}` : '',
+      crit.ends ? `berakhir: ${crit.ends}` : '',
+    ].filter(Boolean).join(' | ') || 'apa saja';
+    console.log(paint('cyan', `\n🎯 Kriteria: ${label}`));
+    const maxAttempts = Number(maxA || 50) || 50;
+    const huntArgs = {
+      packageId: pkg.id, crit, maxAttempts, delayMs: 800,
+      onProgress: ({ attempt, checked, hits, rateLimited: rl2 }) => {
+        if (hits) return;
+        if (rl2) { process.stdout.write('\n' + warn('Kena throttle (429) — menunggu, lalu coba lagi...')); return; }
+        process.stdout.write(`\r   percobaan ${attempt}/${maxAttempts} — sudah cek ${checked} nomor, belum ketemu...`);
+      },
+    };
+    if (prov === 'im3') huntArgs.categories = ['reg', 'platinum', 'gold', 'silver'];
+    const res = await PROV[prov].core.huntNumbers(huntArgs);
+    process.stdout.write('\n');
+    if (!res.hits.length) {
+      if (res.rateLimited) {
+        console.log(err('Berhenti karena server me-throttle (429). Tunggu beberapa menit, lalu coba lagi.'));
+        return null;
+      }
+      console.log(err(`Tidak ketemu setelah ${res.attempts} percobaan (${res.checked} nomor dicek) — ulang dari pertanyaan kriteria.`));
+      continue; // ulang dari pertanyaan kriteria nomor
+    }
+    console.log(ok(`Ketemu setelah ${res.attempts} percobaan (${res.checked} nomor dicek):`));
+    printTable(['No', 'Nomor', 'Digit', 'Label'],
+      res.hits.map((n, i) => [String(i + 1), paint('bold', n.number), String(n.number.length), n.label || '']));
+    for (;;) {
+      const sel = await ask('\nPilih: [Enter] = nomor 1, ketik angka = pilih nomor itu, X = batal, S = cari lagi: ');
+      const s = sel.toLowerCase();
+      if (s === 'x') return null;
+      if (s === 's') break; // cari lagi — kriteria sama, hunt ulang
+      if (sel === '') return res.hits[0];
+      const chosen = res.hits[Number(sel) - 1];
+      if (!chosen) { console.log(err('Pilihan tidak ada.')); continue; }
+      return chosen;
+    }
+    // S -> hunt ulang dengan kriteria yang sama (tanpa tanya kriteria lagi)
+    const res2 = await PROV[prov].core.huntNumbers(huntArgs);
+    process.stdout.write('\n');
+    if (!res2.hits.length) {
+      console.log(err(`Tidak ketemu setelah ${res2.attempts} percobaan (${res2.checked} nomor dicek) — ulang dari pertanyaan kriteria.`));
       continue;
     }
-    console.log(`\nNomor terpilih: ${paint('bold', paint('green', chosen.number))} [${chosen.label}] id=${chosen.id}`);
-    const conf = await ask('Pakai nomor ini? [Enter = ya, ketik "lagi" = cari nomor lain]: ');
-    if (conf === '') return chosen;
-    const next = await askChoice('Cari lagi: [1] manual, [2] auto hunt, [0] batal: ', ['1', '2', '0']);
-    if (next === '0') return null;
-    mode = next;
+    console.log(ok(`Ketemu setelah ${res2.attempts} percobaan (${res2.checked} nomor dicek):`));
+    printTable(['No', 'Nomor', 'Digit', 'Label'],
+      res2.hits.map((n, i) => [String(i + 1), paint('bold', n.number), String(n.number.length), n.label || '']));
+    const sel2 = await ask('\nPilih: [Enter] = nomor 1, ketik angka = pilih nomor itu, X = batal, S = cari lagi: ');
+    const s2 = sel2.toLowerCase();
+    if (s2 === 'x') return null;
+    if (s2 === 's') continue; // kembali ke pertanyaan kriteria (sudah 2x cari)
+    if (sel2 === '') return res2.hits[0];
+    const chosen2 = res2.hits[Number(sel2) - 1];
+    if (!chosen2) { console.log(err('Pilihan tidak ada — kembali ke pertanyaan kriteria.')); continue; }
+    return chosen2;
   }
 }
 
-async function huntFlow(pkg) {
-  section('Auto Hunt Nomor Cantik');
-  const digits = await ask('Jumlah digit (misal 11, atau 10,11,12 — Enter = apa saja): ');
-  const prefix = await ask('Prefix (misal 0815,0855 — Enter = apa saja): ');
-  const contains = await ask('Harus mengandung digit (misal 6666 — Enter = tidak ada): ');
-  const ends = await ask('Harus berakhir dengan (misal 123 — Enter = tidak ada): ');
-  const maxA = await ask('Maksimal percobaan [default 50]: ');
-  const crit = {
-    digits: new Set(digits.split(',').map((s) => Number(s.trim())).filter((n) => n > 0)),
-    prefixes: prefix.split(',').map((s) => s.trim()).filter(Boolean),
-    contains: contains.trim(),
-    ends: ends.trim(),
-  };
-  const label = [
-    crit.digits.size ? `digit: ${[...crit.digits].sort().join('/')}` : '',
-    crit.prefixes.length ? `prefix: ${crit.prefixes.join(', ')}` : '',
-    crit.contains ? `mengandung: ${crit.contains}` : '',
-    crit.ends ? `berakhir: ${crit.ends}` : '',
-  ].filter(Boolean).join(' | ') || 'apa saja';
-  console.log(paint('cyan', `\n🎯 Kriteria: ${label}`));
-  const res = await core.huntNumbers({
-    packageId: pkg.id,
-    categories: ['reg', 'platinum', 'gold', 'silver'],
-    crit,
-    maxAttempts: Number(maxA || 50),
-    delayMs: 800,
-    onProgress: ({ attempt, checked, hits, rateLimited: rl }) => {
-      if (hits) return;
-      if (rl) { process.stdout.write('\n' + warn('Kena throttle (429) — menunggu, lalu coba lagi...')); return; }
-      process.stdout.write(`\r   percobaan ${attempt} — sudah cek ${checked} nomor, belum ketemu...`);
-    },
-  });
-  process.stdout.write('\n');
-  if (!res.hits.length) {
-    console.log(err(res.rateLimited
-      ? 'Berhenti karena server me-throttle (429). Tunggu beberapa menit, lalu coba lagi.'
-      : `Tidak ketemu setelah ${res.attempts} percobaan (${res.checked} nomor dicek).`));
-    return null;
-  }
-  console.log(ok(`Ketemu setelah ${res.attempts} percobaan (${res.checked} nomor dicek):`));
-  res.hits.forEach((n, i) => {
-    console.log(`  ${paint('cyan', String(i + 1) + '.')} ${paint('bold', n.number)}  [${n.label}] id=${n.id} (${n.number.length} digit)`);
-  });
-  if (res.hits.length === 1) return res.hits[0];
-  const sel = await ask(`Pilih nomor [1-${res.hits.length}]: `);
-  return res.hits[Number(sel) - 1] || res.hits[0];
+// Pilih nomor: 1 Manual / 2 Auto Nomor Cantik (default Auto).
+async function pickNumberFlow(prov, pkg) {
+  section('Pilih Nomor');
+  console.log(`Paket: ${paint('bold', pkg.name)} — ${paint('green', rupiah(pkg.price))}`);
+  const mode = await select(
+    ['Manual — ketik digit yang dicari', 'Auto Nomor Cantik — hunt berkriteria'],
+    { title: 'Cari Nomor', default: 1, hint: '↑/↓ pilih  •  Enter konfirmasi  •  atau ketik angka (default 2)' },
+  );
+  if (mode === null) return null;
+  if (mode === 0) return manualPick(prov, pkg);
+  return autoHuntPick(prov, pkg);
 }
 
-async function inputNameEmail() {
+async function inputNameEmail(prov) {
   section('Data Pembeli');
   // --- Nama: manual atau random ---
   let name = '';
@@ -544,7 +1162,10 @@ async function inputNameEmail() {
     email = await ask('Email: ');
   }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('email tidak valid.');
-  const phone = await ask('Nomor WhatsApp (opsional, Enter = kosong): ');
+  const phonePrompt = prov === 'tri'
+    ? 'Nomor WA (opsional, Enter = kosong): '
+    : 'Nomor WhatsApp (opsional, Enter = kosong): ';
+  const phone = await ask(phonePrompt);
   if (phone && phone.length < 10) throw new Error('WhatsApp minimal 10 karakter bila diisi.');
   return { name, email, phone };
 }
@@ -553,33 +1174,11 @@ async function inputNameEmail() {
 const QUICK_MAX = 10; // maks eSIM sekali jalan (jaga-jaga: jangan spam create order)
 const CREATE_DELAY_MS = 6500; // jeda antar create order (batas server: ~1 order / 6 dtk)
 
-// Ambil satu nomor acak yang tersedia: 1 batch per kategori, acak urutan,
-// cek satu-satu sampai ketemu yang available (maks 8 cek per batch).
-async function pickRandomNumber(pkg) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
-    const all = [];
-    for (const c of ['reg', 'platinum', 'gold', 'silver']) {
-      all.push(...await core.listNumbers(pkg.id, c, ''));
-    }
-    for (let i = all.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [all[i], all[j]] = [all[j], all[i]];
-    }
-    for (const cand of all.slice(0, 8)) {
-      try {
-        const r = await core.checkNumber(cand.id);
-        if (r && r.available !== false) return cand;
-      } catch { /* lanjut ke kandidat berikut */ }
-    }
-  }
-  return null;
-}
-
 // Polling SEMUA order quick order secara paralel (per ronde): tiap order
 // dicek statusnya; yang sudah PAID langsung diambil QR eSIM-nya, yang
 // kedaluwarsa (status 21 / lewat 10 menit) ditutup. Berhenti bila semua
 // order sudah beres atau batas 10 menit lewat.
-async function watchQuickOrders(orders) {
+async function watchQuickOrders(prov, orders) {
   section('Cek Pembayaran');
   console.log(paint('gray', `Mengecek ${orders.length} order tiap ${POLL_SECONDS} detik sampai semuanya paid / QRIS kedaluwarsa (maks ~10 menit).`));
   const state = orders.map((o) => ({ ...o, status: 2, done: false }));
@@ -588,26 +1187,16 @@ async function watchQuickOrders(orders) {
     for (const o of state) {
       if (o.done) continue;
       try {
-        const res = await core.paycheck(o.order_id);
+        const res = await PROV[prov].core.paycheck(o.order_id);
         o.status = res.status;
       } catch { /* gagal cek — tetap pending, coba lagi ronde berikut */ }
       const now = new Date().toLocaleTimeString('id-ID');
       if (o.status === 3) {
         console.log(paint('green', `\n[${now}] PAID — ${o.order_number} (Order ${o.order_id}). Mengambil QR eSIM...`));
         try {
-          const esim = await fetchEsimWithRetry(o.order_code);
-          const file = saveB64Png(esim.qrCode, `esim-${Date.now()}.png`);
-          console.log(ok(`QR eSIM didapat: ${o.order_number}`));
-          printQR(esim.activation_code, `QR eSIM — ${o.order_number}`);
-          console.log(`   ${paint('bold', 'QR PNG          :')} ${file}`);
-          showEsimDates(o.order_date);
-          console.log(`   ${paint('bold', 'Activation code :')} ${esim.activation_code}`);
-          const saved = saveEsimResult({
-            orderId: o.order_id, orderNumber: o.order_number, packageName: o.package_name,
-            orderDate: o.order_date, activationCode: esim.activation_code, qrCode: esim.qrCode,
-          });
-          console.log(`   ${paint('bold', 'Hasil tersimpan :')} ${saved.txtFile}`);
-          markOrderPaid(o.order_id);
+          const esim = await fetchEsimFor(prov, o);
+          showEsimResult(prov, o, esim, o.order_date);
+          markOrderPaid(prov, o.order_id);
         } catch (e) {
           console.log(err(`QR eSIM ${o.order_number} gagal diambil: ${e.message || e} — ambil lagi lewat menu "Ambil QR eSIM".`));
         }
@@ -630,10 +1219,14 @@ async function watchQuickOrders(orders) {
     await sleep(POLL_SECONDS * 1000);
   }
   section('Ringkasan Quick Order');
-  for (const o of state) {
-    const st = o.status === 3 ? paint('green', 'PAID ✅') : paint('red', 'tidak terbayar / kedaluwarsa');
-    console.log(`  ${paint('bold', o.order_number)} — ${o.package_name} | Order ${o.order_id} → ${st}`);
-  }
+  printTable(['No', 'Nomor', 'Paket', 'Order ID', 'Status'],
+    state.map((o, i) => [
+      String(i + 1),
+      paint('bold', o.order_number),
+      o.package_name,
+      String(o.order_id),
+      o.status === 3 ? paint('green', 'PAID ✅') : paint('red', 'tidak terbayar / kedaluwarsa'),
+    ]), [4, 13, 22, 13, 28]);
 }
 
 // Menu 1 — Quick Order: sekali jalan, N eSIM sekaligus, semuanya otomatis
@@ -642,10 +1235,11 @@ async function watchQuickOrders(orders) {
 // Perhatian: mengetik jumlah di sini = konfirmasi membuat order NYATA
 // (Rp1 per eSIM paket default) — tidak ada konfirmasi kedua, sesuai
 // permintaan "sekali klik langsung otomatis semua".
-async function quickOrder() {
-  section('⚡ Quick Order');
-  const pkgs = await core.listPackages();
-  const pkg = pkgs.find((p) => p.id === 4324) || pkgs[0]; // default: Perdana eSIM 5GB Rp1
+async function quickOrder(prov) {
+  const p = PROV[prov];
+  section(`⚡ Quick Order — ${p.label}`);
+  const pkgs = await p.core.listPackages();
+  const pkg = pkgs.find((x) => x.id === p.defaultPkg) || pkgs[0]; // default: Perdana eSIM 5GB Rp1
   const nRaw = await ask(`Berapa eSIM yang mau dibuat sekaligus? [1-${QUICK_MAX}, Enter = 1]: `);
   const n = Math.min(Math.max(Number(nRaw || 1) || 1, 1), QUICK_MAX);
   console.log(`\n${paint('bold', 'Rencana:')} ${n}x ${paint('bold', pkg.name)} — ${paint('green', rupiah(pkg.price))} (total ${paint('green', rupiah(pkg.price * n))})`);
@@ -659,396 +1253,493 @@ async function quickOrder() {
       await sleep(CREATE_DELAY_MS);
     }
     console.log(paint('cyan', `\n── Order ${i + 1}/${n} ──`));
-    const chosen = await pickRandomNumber(pkg);
-    if (!chosen) { console.log(err(`Order ${i + 1}: tidak dapat nomor — lewati.`)); continue; }
-    const name = randomName();
-    const email = randomEmail(name);
-    console.log(`Nomor: ${paint('bold', chosen.number)} [${chosen.label}] | Nama: ${name} | Email: ${email}`);
-    const created = await core.createOrder({
-      numberId: chosen.id, name, phone: '', email, packageId: pkg.id,
-    });
-    const detail = await core.orderDetail(decodeURIComponent(created.order_code));
-    const result = {
-      order_id: detail.order_code,
-      order_number: detail.order_number,
-      package_name: detail.package_name,
-      total_price: detail.total_price,
-      order_code: decodeURIComponent(created.order_code),
-      order_date: created.order_date,
-      expire_minutes: created.expire,
-      qris_raw: created.link,
-    };
-    result.qris_png = saveB64Png(created.qr_link, `qris-${result.order_id}.png`);
-    saveJson(result, `order-${result.order_id}.json`);
+    let result = null;
+    for (let attempt = 1; attempt <= 2 && !result; attempt++) {
+      const chosen = await pickRandomNumber(prov, pkg);
+      if (!chosen) { console.log(err(`Order ${i + 1}: tidak dapat nomor — lewati.`)); break; }
+      const name = randomName();
+      const email = randomEmail(name);
+      console.log(`Nomor: ${paint('bold', chosen.number)} [${chosen.label}] | Nama: ${name} | Email: ${email}`);
+      try {
+        result = await createOrderFor(prov, { pkg, chosen, name, email, phone: '' });
+      } catch (e) {
+        const msg = String(e.message || e);
+        if (msg.includes('already taken') || msg.includes('tidak tersedia')) {
+          console.log(warn(`Nomor ${chosen.number} ternyata sudah diambil orang lain — coba nomor lain...`));
+          continue;
+        }
+        throw e;
+      }
+    }
+    if (!result) continue;
     console.log(ok(`Order ${i + 1} dibuat: ${result.order_number} — Order ${result.order_id} — ${rupiah(result.total_price)}`));
-    const qrShown = printQR(result.qris_raw, `QRIS ${i + 1}/${n} — ${result.order_number} (berlaku ${result.expire_minutes} menit)`);
-    if (!qrShown) console.log(paint('bold', `   Scan file PNG-nya: ${result.qris_png}`));
+    showQris(prov, result, `QRIS ${i + 1}/${n} — ${result.order_number} (berlaku ${result.expire_minutes} menit)`);
     orders.push(result);
   }
   if (!orders.length) { console.log(err('Tidak ada order yang berhasil dibuat.')); return; }
   // ---- fase 2: cek pembayaran semua order bareng-bareng ----
-  await watchQuickOrders(orders);
+  await watchQuickOrders(prov, orders);
 }
 
-async function orderFlow(preselected) {
+// Menu 2 — Manual Order: pilih paket -> pilih nomor (manual/auto) ->
+// nama/email/WA -> konfirmasi -> order QRIS -> polling.
+async function orderFlow(prov, preselected) {
+  const p = PROV[prov];
   let pkg, chosen;
   if (preselected) {
-    // dari menu Hunt (nomor sudah dipilih + dikonfirmasi di sana)
     ({ pkg, chosen } = preselected);
-    section('Order eSIM Baru');
+    section(`Order eSIM Baru — ${p.label}`);
     console.log(`Paket: ${paint('bold', pkg.name)} — ${paint('green', rupiah(pkg.price))}`);
     console.log(`Nomor: ${paint('bold', paint('green', chosen.number))} [${chosen.label}]`);
   } else {
-    pkg = await pickPackage();
-    chosen = await pickNumber(pkg);
-    if (!chosen) {
-      console.log(info('Dibatalkan — kembali ke menu utama.'));
-      return;
+    pkg = await pickPackage(prov);
+    if (!pkg) { console.log(info('Dibatalkan — kembali ke menu utama.')); return; }
+    for (;;) {
+      chosen = await pickNumberFlow(prov, pkg);
+      if (!chosen) { console.log(info('Dibatalkan — kembali ke menu utama.')); return; }
+      console.log(`\nNomor terpilih: ${paint('bold', paint('green', chosen.number))} [${chosen.label}] id=${chosen.id}`);
+      const conf = await ask('Pakai nomor ini? [Enter = ya, ketik "lagi" = cari nomor lain]: ');
+      if (conf === '') break;
+      // "lagi" -> cari nomor lain (paket sama)
     }
   }
-  const { name, email, phone } = await inputNameEmail();
+  const { name, email, phone } = await inputNameEmail(prov);
   console.log(`\n${paint('bold', 'Ringkasan:')} ${chosen.number} | ${pkg.name} ${rupiah(pkg.price)} | ${name} | ${email}`);
   const okCreate = await askChoice('Buat order QRIS nyata? (ya/tidak): ', ['ya', 'tidak']);
   if (okCreate !== 'ya') { console.log(info('Dibatalkan, tidak ada order yang dibuat.')); return; }
 
-  const avail = await core.checkNumber(chosen.id);
-  if (avail && avail.available === false) throw new Error(`nomor id ${chosen.id} sudah tidak tersedia.`);
-  const created = await core.createOrder({
-    numberId: chosen.id, name, phone, email, packageId: pkg.id,
-  });
-  const detail = await core.orderDetail(decodeURIComponent(created.order_code));
-  const result = {
-    order_id: detail.order_code,
-    order_number: detail.order_number,
-    package_name: detail.package_name,
-    total_price: detail.total_price,
-    order_code: decodeURIComponent(created.order_code),
-    order_date: created.order_date,
-    expire_minutes: created.expire,
-    qris_raw: created.link,
-  };
-  result.qris_png = saveB64Png(created.qr_link, `qris-${result.order_id}.png`);
-  saveJson(result, `order-${result.order_id}.json`);
+  let result = null;
+  for (;;) {
+    try {
+      const avail = await checkAvailability(prov, chosen);
+      if (avail && avail.available === false) {
+        console.log(err(`Nomor ${chosen.number} sudah tidak tersedia — pilih nomor lain.`));
+        chosen = await pickNumberFlow(prov, pkg);
+        if (!chosen) { console.log(info('Dibatalkan — kembali ke menu utama.')); return; }
+        continue;
+      }
+      result = await createOrderFor(prov, { pkg, chosen, name, email, phone });
+      break;
+    } catch (e) {
+      const msg = String(e.message || e);
+      if (msg.includes('already taken') || msg.includes('tidak tersedia')) {
+        console.log(err(`Nomor ${chosen.number} ternyata sudah diambil orang lain — pilih nomor lain.`));
+        chosen = await pickNumberFlow(prov, pkg);
+        if (!chosen) { console.log(info('Dibatalkan — kembali ke menu utama.')); return; }
+        continue;
+      }
+      throw e;
+    }
+  }
 
   console.log('\n' + ok('Order dibuat (QRIS):'));
   console.log(`   ${paint('bold', 'Order ID :')} ${result.order_id}`);
   console.log(`   ${paint('bold', 'Nomor    :')} ${result.order_number} — ${result.package_name}`);
   console.log(`   ${paint('bold', 'Total    :')} ${paint('green', rupiah(result.total_price))} — QRIS berlaku ${result.expire_minutes} menit`);
   console.log(`   ${paint('bold', 'QR PNG   :')} ${result.qris_png}`);
-  const qrShown = printQR(result.qris_raw, 'QRIS — scan pakai aplikasi pembayaran apa saja');
-  if (!qrShown) {
-    console.log(paint('bold', `   Scan file PNG-nya saja: ${result.qris_png}`));
-  }
-  console.log(paint('gray', `   QRIS raw: ${result.qris_raw}`));
+  showQris(prov, result, 'QRIS — scan pakai aplikasi pembayaran apa saja');
   const goWatch = await askChoice('\nSudah bayar? Lanjut polling status sampai paid? (ya/tidak, Enter = ya): ', ['ya', 'tidak', '']);
   if (goWatch === 'ya' || goWatch === '') {
-    await watchOrder(result.order_id, result.order_code, {
+    await watchOrder(prov, result.order_id, result.order_code, {
       orderNumber: result.order_number, packageName: result.package_name, orderDate: result.order_date,
     });
-  }
-  else {
-    console.log(info('Nanti bisa lanjut dari menu "Riwayat Pesanan" atau jalankan:'));
-    console.log(paint('gray', `   node im3-esim.js watch --order-id ${result.order_id} --order-code "${result.order_code}"`));
+  } else {
+    console.log(info('Nanti bisa lanjut dari menu "Riwayat Pesanan".'));
   }
 }
 
-async function packagesMenu() {
-  section('Paket eSIM IM3');
-  const pkgs = await core.listPackages();
-  pkgs.forEach((p, i) => {
-    const disc = p.old_price ? paint('gray', ` (coret ${rupiah(p.old_price)})`) : '';
-    console.log(`  ${paint('cyan', String(i + 1) + '.')} [${p.id}] ${paint('bold', p.name)} — ${paint('green', rupiah(p.price))}${disc}`);
+// ---------------------------------------------------------------- Hunt (harvest)
+async function huntMenu(prov) {
+  const p = PROV[prov];
+  section(`🎯 Hunt Nomor Cantik — ${p.label}`);
+  console.log(paint('gray', 'Metode harvest: sapuan kata kunci triple/quartet ke database — nomor cantik disimpan ID-nya saja, tanpa order.'));
+  const sum0 = p.core.summarizeDb(p.core.loadDb());
+  console.log(`Database sekarang: ${paint('bold', String(sum0.total))} nomor tersimpan (${p.dbLabel}).`);
+  const roundsRaw = await ask('Berapa putaran sapuan? [Enter = 1, ketik "loop" = jalan terus sampai Ctrl+C]: ');
+  const loop = roundsRaw.toLowerCase() === 'loop';
+  const rounds = loop ? 1 : Math.max(Number(roundsRaw || 1) || 1, 1);
+  let intervalSec = 0;
+  if (loop) {
+    const iv = await ask('Jeda antar putaran (detik)? [Enter = 0, langsung gas tanpa jeda; isi detik, misal 60]: ');
+    intervalSec = Math.max(Number(iv || 0) || 0, 0);
+  }
+  console.log(paint('gray', loop
+    ? (intervalSec > 0
+      ? `Mode LOOP — putaran berulang tiap ${intervalSec} dtk sampai Ctrl+C. Database tersimpan tiap putaran.`
+      : 'Mode LOOP — langsung gas tanpa jeda antar putaran, sampai Ctrl+C. Database tersimpan tiap putaran.')
+    : `Menyapu ${rounds} putaran...`));
+  await p.core.harvestNumbers({
+    packageId: p.defaultPkg, rounds, loop, intervalSec, delayMs: 500,
+    onProgress: (pr) => {
+      if (pr.roundDone) {
+        process.stdout.write(`\n   putaran ${pr.round} selesai — baru: ${pr.newFound} nomor, dicek: ${pr.checked} (unik: ${pr.unique})`);
+        return;
+      }
+      if (pr.rateLimited) {
+        process.stdout.write('\n   ⚠️ kena throttle (429) — menunggu, lalu coba lagi...');
+        return;
+      }
+      process.stdout.write(`\r   putaran ${pr.round} — kata kunci "${pr.term}" — dicek ${pr.checked} (unik ${pr.unique}), baru ${pr.newFound}...`);
+    },
   });
+  const s2 = p.core.summarizeDb(p.core.loadDb());
+  console.log(`\n${ok(`Database sekarang: ${s2.total} nomor ` +
+    `(${(s2.byDigits['10'] || 0)}x 10 digit, ${(s2.byDigits['11'] || 0)}x 11 digit, ` +
+    `${(s2.byDigits['12'] || 0)}x 12 digit; ` +
+    `${(s2.byPattern.triple || 0)} triple, ${(s2.byPattern.quartet || 0)} quartet).`)}`);
 }
 
-async function statusMenu() {
-  section('Cek Status Order');
-  const orderId = await ask('Order ID (misal 950002009xxx): ');
-  if (!orderId) return;
-  const res = await core.paycheck(orderId);
-  console.log(`\nOrder ${res.code}: ${statusLabel(res.status)} (status=${res.status})`);
+// ---------------------------------------------------------------- database nomor cantik
+function dbTableRows(list) {
+  return list.map((e, i) => [
+    String(i + 1),
+    paint('bold', e.number),
+    String(e.digits),
+    `${e.pattern}: ${e.runs.join(',')}`,
+    e.available === true ? paint('green', 'Tersedia')
+      : e.available === false ? paint('red', 'Tidak tersedia')
+      : paint('gray', 'Belum dicek'),
+  ]);
 }
 
-async function esimMenu() {
-  section('Ambil QR eSIM');
-  const orders = readHistory();
-  let orderCode = '';
-  let meta = {};
-  if (orders.length) {
-    // Hanya order yang SUDAH DIBAYAR yang bisa diambil QR eSIM-nya.
-    // Order yang belum dibayar / QRIS-nya kedaluwarsa tidak punya QR eSIM,
-    // jadi ditampilkan terpisah dan tidak bisa dipilih.
+async function dbMenu(prov) {
+  const p = PROV[prov];
+  section(`💎 Database Nomor Cantik — ${p.label}`);
+  const showTable = () => {
+    const db = p.core.loadDb();
+    const sum = p.core.summarizeDb(db);
+    console.log(`Total tersimpan: ${paint('bold', String(sum.total))} nomor ` +
+      `(${(sum.byDigits['10'] || 0)}x 10 digit, ${(sum.byDigits['11'] || 0)}x 11 digit, ` +
+      `${(sum.byDigits['12'] || 0)}x 12 digit; ` +
+      `${(sum.byPattern.triple || 0)} triple, ${(sum.byPattern.quartet || 0)} quartet) — ${p.dbLabel}`);
+    console.log(paint('gray', 'Nomor di sini hanya ID yang pernah terlihat — sebelum order, ketersediaan dicek ulang ke server.'));
+    const list = db.numbers.slice(0, 50);
+    if (!list.length) {
+      console.log(info('Database kosong — isi dulu lewat menu "Hunt Nomor Cantik".'));
+      return { db, list };
+    }
+    if (db.numbers.length > 50) console.log(paint('gray', `Menampilkan 50 dari ${db.numbers.length} nomor.`));
+    console.log('');
+    printTable(['No', 'Nomor', 'Digit', 'Pola', 'Status'], dbTableRows(list), [4, 13, 6, 16, 16]);
+    return { db, list };
+  };
+  let { db, list } = showTable();
+  if (!list.length) return;
+  for (;;) {
+    const act = (await ask('\n[O] Order nomor  •  [H] Hapus nomor  •  [R] Refresh ketersediaan  •  [K] Kembali: ')).toLowerCase();
+    if (act === 'k' || act === '') return;
+    if (act === 'o') {
+      const sel = await ask('Pilih nomor urut [1-..], [Enter] batal: ');
+      if (!sel) continue;
+      const picked = list[Number(sel) - 1];
+      if (!picked) { console.log(err('Pilihan tidak ada.')); continue; }
+      console.log(paint('gray', 'Mengecek ketersediaan nomor ke server...'));
+      let avail = null;
+      try {
+        avail = prov === 'im3' ? await im3.checkNumber(picked.id) : await tri.checkNumber(picked.number);
+      } catch { /* biarkan null — lanjut order, server yang memutuskan */ }
+      if (avail && avail.available === false) {
+        console.log(err(`Nomor ${picked.number} sudah tidak tersedia — dihapus dari database.`));
+        db = p.core.loadDb();
+        db.numbers = db.numbers.filter((e) => e.number !== picked.number);
+        p.core.saveDb(db);
+        ({ db, list } = showTable());
+        if (!list.length) return;
+        continue;
+      }
+      console.log(ok(`Nomor ${picked.number} masih tersedia — lanjut order.`));
+      const pkgs = await p.core.listPackages();
+      const pkg = pkgs.find((x) => x.id === picked.package_id) || pkgs.find((x) => x.id === p.defaultPkg) || pkgs[0];
+      const chosen = { id: picked.id, number: picked.number, label: picked.category || p.label };
+      if (prov === 'tri') chosen.msisdn = tri.toMsisdn(picked.number);
+      await orderFlow(prov, { pkg, chosen });
+      return;
+    }
+    if (act === 'h') {
+      const raw = await ask('Nomor urut yang dihapus (boleh banyak, pisah pakai ";", misal 1;3;5) — [Enter] batal: ');
+      if (!raw) continue;
+      const idxs = [...new Set(raw.split(';').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n >= 1 && n <= list.length))];
+      if (!idxs.length) { console.log(err('Tidak ada nomor urut yang valid.')); continue; }
+      console.log(`Akan dihapus: ${idxs.map((i) => list[i - 1].number).join(', ')}`);
+      const conf = await askChoice('Yakin hapus? (ya/tidak): ', ['ya', 'tidak']);
+      if (conf !== 'ya') { console.log(info('Dibatalkan.')); continue; }
+      const toDelete = new Set(idxs.map((i) => list[i - 1].number));
+      db = p.core.loadDb();
+      const before = db.numbers.length;
+      db.numbers = db.numbers.filter((e) => !toDelete.has(e.number));
+      p.core.saveDb(db);
+      console.log(ok(`${before - db.numbers.length} nomor dihapus dari database.`));
+      ({ db, list } = showTable());
+      if (!list.length) return;
+      continue;
+    }
+    if (act === 'r') {
+      console.log(paint('gray', 'Mengecek ulang ketersediaan tiap nomor yang tampil...'));
+      for (const e of list) {
+        try {
+          const r = prov === 'im3' ? await im3.checkNumber(e.id) : await tri.checkNumber(e.number, 2);
+          e.available = r ? r.available !== false : null;
+          e.checked_at = new Date().toISOString();
+        } catch { e.available = null; }
+        await sleep(200);
+      }
+      db = p.core.loadDb();
+      for (const e of list) {
+        const stored = db.numbers.find((x) => x.number === e.number);
+        if (stored) { stored.available = e.available; stored.checked_at = e.checked_at; }
+      }
+      p.core.saveDb(db);
+      console.log(ok('Refresh selesai — nomor yang sudah tidak tersedia ditandai merah dan tidak bisa di-order.'));
+      ({ db, list } = showTable());
+      if (!list.length) return;
+      continue;
+    }
+    console.log(err('Pilihan tidak valid. Pakai O / H / R / K.'));
+  }
+}
+
+// ---------------------------------------------------------------- Riwayat Pesanan
+async function historyMenu(prov) {
+  const p = PROV[prov];
+  section(`📋 Riwayat Pesanan — ${p.label}`);
+  const load = async () => {
+    const orders = readHistory(prov);
+    if (!orders.length) return { orders, withStatus: [] };
+    console.log(paint('gray', 'Mengecek status bayar tiap order...'));
+    const withStatus = [];
+    for (const o of orders) {
+      const st = await resolveOrderStatus(prov, o);
+      withStatus.push({ ...o, _status: st, _expired: isExpiredUnpaid(o, st) });
+      await sleep(300);
+    }
+    return { orders, withStatus };
+  };
+  const showTable = (withStatus) => {
+    if (!withStatus.length) {
+      console.log(info('Belum ada order tersimpan. Order yang dibuat lewat menu ini akan tercatat di sini.'));
+      return;
+    }
+    printTable(['No', 'Nomor', 'Paket', 'Total', 'Status', 'Scan'],
+      withStatus.map((o, i) => [
+        String(i + 1),
+        paint('bold', o.order_number || '-'),
+        o.package_name || '-',
+        rupiah(o.total_price || 0),
+        o._status === 3 ? paint('green', 'PAID')
+          : o._expired ? paint('red', 'QRIS kedaluwarsa')
+          : paint('yellow', statusText(o._status)),
+        o.scanned ? paint('green', '✓ Sudah') : paint('gray', '— Belum'),
+      ]), [4, 13, 20, 10, 16, 10]);
+    console.log(paint('gray', 'Order ID tiap baris bisa dilihat di menu detail (pilih nomor urut).'));
+  };
+  let { withStatus } = await load();
+  if (!withStatus.length) {
+    console.log(info('Belum ada order tersimpan di ./out/. Order yang dibuat lewat menu ini akan tercatat di sini.'));
+    return;
+  }
+  showTable(withStatus);
+  for (;;) {
+    const sel = await ask('\nPilih No. untuk detail, [H] hapus order, [Enter] kembali: ');
+    if (sel === '') return;
+    if (sel.toLowerCase() === 'h') {
+      const raw = await ask('Nomor urut yang dihapus (boleh banyak, pisah ";", misal 1;3) — [Enter] batal: ');
+      if (!raw) continue;
+      const idxs = [...new Set(raw.split(';').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n >= 1 && n <= withStatus.length))];
+      if (!idxs.length) { console.log(err('Tidak ada nomor urut yang valid.')); continue; }
+      const targets = idxs.map((i) => withStatus[i - 1]);
+      console.log('Akan dihapus (file order + file QR di hasil/):');
+      for (const o of targets) console.log(`  • ${o.order_number} — Order ${o.order_id} (${o.package_name})`);
+      const conf = await askChoice('Yakin hapus? (ya/tidak): ', ['ya', 'tidak']);
+      if (conf !== 'ya') { console.log(info('Dibatalkan.')); continue; }
+      for (const o of targets) {
+        const removed = deleteOrder(prov, o);
+        console.log(ok(`Order ${o.order_id} dihapus (${removed.length} file).`));
+      }
+      ({ withStatus } = await load());
+      if (!withStatus.length) { console.log(info('Riwayat sekarang kosong.')); return; }
+      showTable(withStatus);
+      continue;
+    }
+    const o = withStatus[Number(sel) - 1];
+    if (!o) { console.log(err('Pilihan tidak ada.')); continue; }
+    console.log(`\n${paint('bold', 'Order ID')}   : ${o.order_id}`);
+    console.log(`${paint('bold', 'Nomor')}      : ${o.order_number} — ${o.package_name}`);
+    console.log(`${paint('bold', 'Total')}      : ${rupiah(o.total_price)} | dibuat ${o.order_date || '-'}`);
+    console.log(`${paint('bold', 'Status')}     : ${statusLabel(o._status)}${o._expired ? paint('red', ' (QRIS kedaluwarsa)') : ''}`);
+    console.log(`${paint('bold', 'Di-scan')}    : ${o.scanned ? paint('green', `sudah (${o.scanned_at || ''})`) : 'belum'}`);
+    console.log(`${paint('bold', 'QR QRIS')}    : ${o.qris_png || '-'}`);
+    const act = await askChoice('Aksi: [1] cek status, [2] lanjut polling sampai paid, [3] ambil QR eSIM, [Enter] kembali: ', ['1', '2', '3', '']);
+    if (act === '1') {
+      const res = await p.core.paycheck(o.order_id);
+      console.log(`\nOrder ${res.code}: ${statusLabel(res.status)} (status=${res.status})`);
+    } else if (act === '2') {
+      await watchOrder(prov, o.order_id, o.order_code, {
+        orderNumber: o.order_number, packageName: o.package_name, orderDate: o.order_date,
+      });
+      ({ withStatus } = await load());
+      showTable(withStatus);
+    } else if (act === '3') {
+      if (o._status !== 3) {
+        console.log(warn('Order ini belum dibayar — QR eSIM belum ada.'));
+        continue;
+      }
+      const esim = await fetchEsimFor(prov, o);
+      showEsimResult(prov, o, esim, o.order_date);
+      markOrderPaid(prov, o.order_id);
+      ({ withStatus } = await load());
+      showTable(withStatus);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- Ambil QR eSIM
+async function esimMenu(prov) {
+  const p = PROV[prov];
+  section(`📱 Ambil QR eSIM — ${p.label}`);
+  const load = async () => {
+    const orders = readHistory(prov);
+    if (!orders.length) return { paid: [], unpaid: [] };
     console.log(paint('gray', 'Mengecek status bayar tiap order...'));
     const paid = [];
     const unpaid = [];
     for (const o of orders) {
-      const st = await resolveOrderStatus(o);
-      (st === 3 ? paid : unpaid).push({ ...o, _status: st });
+      const st = await resolveOrderStatus(prov, o);
+      (st === 3 ? paid : unpaid).push({ ...o, _status: st, _expired: isExpiredUnpaid(o, st) });
       await sleep(300);
     }
+    return { paid, unpaid };
+  };
+  const showLists = (paid, unpaid) => {
     if (paid.length) {
-      console.log(paint('bold', '\nSudah dibayar — bisa diambil QR eSIM-nya:'));
-      paid.forEach((o, i) => {
-        console.log(`  ${paint('cyan', String(i + 1) + '.')} ${paint('bold', o.order_number)} — ${o.package_name} | Order ${o.order_id} | ${o.order_date || ''}`);
-      });
+      console.log(paint('bold', 'Sudah dibayar — bisa diambil QR eSIM-nya:'));
+      printTable(['No', 'Nomor', 'Paket', 'Order ID', 'Tanggal', 'Scan'],
+        paid.map((o, i) => [
+          String(i + 1),
+          paint('bold', o.order_number || '-'),
+          o.package_name || '-',
+          String(o.order_id),
+          (o.order_date || '').slice(0, 10),
+          o.scanned ? paint('green', '✓ Sudah') : paint('gray', '— Belum'),
+        ]), [4, 13, 20, 13, 11, 10]);
     } else {
       console.log(warn('Belum ada order yang sudah dibayar.'));
     }
     if (unpaid.length) {
       console.log(paint('gray', '\nBelum bisa diambil QR-nya (tidak bisa dipilih):'));
-      unpaid.forEach((o) => {
-        const note = isExpiredUnpaid(o, o._status) ? 'QRIS kedaluwarsa' : 'menunggu bayar';
+      for (const o of unpaid) {
+        const note = o._expired ? 'QRIS kedaluwarsa' : 'menunggu bayar';
         console.log(paint('gray', `  • ${o.order_number} — ${o.package_name} | Order ${o.order_id} | ${o.order_date || ''} (${note})`));
-      });
-    }
-    if (!paid.length) return;
-    const sel = await ask('\nPilih nomor [1-..], atau ketik order code langsung, [Enter] kembali: ');
-    if (!sel) return;
-    const picked = paid[Number(sel) - 1];
-    if (picked) {
-      orderCode = picked.order_code;
-      meta = { orderId: picked.order_id, orderNumber: picked.order_number, packageName: picked.package_name, orderDate: picked.order_date };
-    } else {
-      orderCode = sel; // dianggap order code yang diketik manual
-    }
-  } else {
-    console.log(info('Belum ada order tersimpan di ./out/.'));
-    orderCode = await ask('Order code (dari hasil order, diawali huruf acak): ');
-    if (!orderCode) return;
-  }
-  console.log(info('Mengambil QR eSIM (retry otomatis bila masih In-Progress)...'));
-  const esim = await fetchEsimWithRetry(orderCode);
-  if (!meta.orderId) {
-    // order tidak ada di riwayat: coba ambil datanya dari server
-    try {
-      const d = await core.orderDetail(orderCode);
-      meta = { orderId: d.order_code, orderNumber: d.order_number, packageName: d.package_name, orderDate: d.order_date };
-    } catch { /* abaikan — tanggal & nomor tetap kosong */ }
-  }
-  const orderId = meta.orderId || String(Date.now());
-  const file = saveB64Png(esim.qrCode, `esim-${Date.now()}.png`);
-  console.log('\n' + ok('QR eSIM didapat:'));
-  printQR(esim.activation_code, 'QR eSIM');
-  console.log(`   ${paint('bold', 'QR PNG          :')} ${file}`);
-  if (meta.orderNumber) console.log(`   ${paint('bold', 'Nomor           :')} ${meta.orderNumber} — ${meta.packageName || ''}`);
-  showEsimDates(meta.orderDate);
-  console.log(`   ${paint('bold', 'Activation code :')} ${esim.activation_code}`);
-  const saved = saveEsimResult({
-    orderId, orderNumber: meta.orderNumber, packageName: meta.packageName,
-    orderDate: meta.orderDate, activationCode: esim.activation_code, qrCode: esim.qrCode,
-  });
-  console.log(`   ${paint('bold', 'Hasil tersimpan :')} ${saved.txtFile}`);
-  console.log(`                     ${saved.pngFile}`);
-  console.log(paint('yellow', '   (kode ini rahasia — jangan disebar)'));
-}
-
-async function historyMenu() {
-  section('Riwayat Pesanan');
-  const orders = readHistory();
-  if (!orders.length) {
-    console.log(info('Belum ada order tersimpan di ./out/. Order yang dibuat lewat menu ini akan tercatat di sini.'));
-    return;
-  }
-  orders.forEach((o, i) => {
-    console.log(`  ${paint('cyan', String(i + 1) + '.')} ${paint('bold', o.order_id)} — ${o.order_number} | ${o.package_name} | ${paint('green', rupiah(o.total_price))} | ${o.order_date || ''}`);
-  });
-  const sel = await ask('\nPilih order untuk detail [Enter = kembali]: ');
-  if (!sel) return;
-  const o = orders[Number(sel) - 1];
-  if (!o) { console.log(err('Pilihan tidak ada.')); return; }
-  console.log(`\n${paint('bold', 'Order ID')}   : ${o.order_id}`);
-  console.log(`${paint('bold', 'Nomor')}      : ${o.order_number} — ${o.package_name}`);
-  console.log(`${paint('bold', 'Total')}      : ${rupiah(o.total_price)} | dibuat ${o.order_date || '-'}`);
-  console.log(`${paint('bold', 'QR QRIS')}    : ${o.qris_png || '-'}`);
-  const act = await askChoice('Aksi: [1] cek status, [2] lanjut polling sampai paid, [3] ambil QR eSIM, [Enter] kembali: ', ['1', '2', '3', '']);
-  if (act === '1') {
-    const res = await core.paycheck(o.order_id);
-    console.log(`\nOrder ${res.code}: ${statusLabel(res.status)} (status=${res.status})`);
-  } else if (act === '2') {
-    await watchOrder(o.order_id, o.order_code, {
-      orderNumber: o.order_number, packageName: o.package_name, orderDate: o.order_date,
-    });
-  } else if (act === '3') {
-    const esim = await fetchEsimWithRetry(o.order_code);
-    const file = saveB64Png(esim.qrCode, `esim-${Date.now()}.png`);
-    console.log('\n' + ok('QR eSIM didapat:'));
-    printQR(esim.activation_code, 'QR eSIM');
-    console.log(`   ${paint('bold', 'QR PNG          :')} ${file}`);
-    console.log(`   ${paint('bold', 'Nomor           :')} ${o.order_number} — ${o.package_name}`);
-    showEsimDates(o.order_date);
-    console.log(`   ${paint('bold', 'Activation code :')} ${esim.activation_code}`);
-    const saved = saveEsimResult({
-      orderId: o.order_id, orderNumber: o.order_number, packageName: o.package_name,
-      orderDate: o.order_date, activationCode: esim.activation_code, qrCode: esim.qrCode,
-    });
-    console.log(`   ${paint('bold', 'Hasil tersimpan :')} ${saved.txtFile}`);
-    console.log(`                     ${saved.pngFile}`);
-  }
-}
-
-async function paymentHistoryMenu() {
-  section('Riwayat Pembayaran');
-  const orders = readHistory();
-  if (!orders.length) {
-    console.log(info('Belum ada order tersimpan di ./out/.'));
-    return;
-  }
-  console.log(paint('gray', 'Mengecek status tiap order ke server...'));
-  for (const o of orders) {
-    try {
-      const res = await core.paycheck(o.order_id);
-      let note = '';
-      if (res.status !== 3 && o.order_date) {
-        const made = new Date(o.order_date.replace(' ', 'T') + '+07:00').getTime();
-        if (!Number.isNaN(made) && Date.now() > made + 10 * 60 * 1000) {
-          note = paint('red', ' (QRIS kedaluwarsa)');
-        }
       }
-      console.log(`  ${paint('bold', o.order_id)} — ${o.order_number} | ${o.package_name} | ${paint('green', rupiah(o.total_price))} → ${statusLabel(res.status)}${note}`);
-    } catch (e) {
-      console.log(`  ${paint('bold', o.order_id)} — ${err('gagal cek: ' + (e.message || e))}`);
     }
-    await sleep(300);
+  };
+  let { paid, unpaid } = await load();
+  if (!paid.length && !unpaid.length) {
+    // Belum ada riwayat: tetap bisa ambil QR pakai kode/ID manual.
+    console.log(info('Belum ada order tersimpan di ./out/.'));
+    const manual = prov === 'im3'
+      ? await ask('Order code (dari hasil order, diawali huruf acak) — [Enter] kembali: ')
+      : await ask('Order ID numerik (dari hasil order) — [Enter] kembali: ');
+    if (!manual) return;
+    const o = prov === 'im3' ? { order_code: manual } : { order_id: manual };
+    console.log(info('Mengambil QR eSIM (retry otomatis bila masih In-Progress)...'));
+    const esim = await fetchEsimFor(prov, o);
+    showEsimResult(prov, { order_id: o.order_id || String(Date.now()), ...o }, esim, null);
+    return;
   }
-}
-
-// ---------------------------------------------------------------- database nomor cantik
-async function dbMenu() {
-  section('💎 Database Nomor Cantik');
-  const sum = core.summarizeDb(core.loadDb());
-  console.log(`Total tersimpan: ${paint('bold', String(sum.total))} nomor ` +
-    `(${(sum.byDigits['10'] || 0)}x 10 digit, ${(sum.byDigits['11'] || 0)}x 11 digit, ` +
-    `${(sum.byDigits['12'] || 0)}x 12 digit; ` +
-    `${(sum.byPattern.triple || 0)} triple, ${(sum.byPattern.quartet || 0)} quartet)`);
-  console.log(paint('gray', 'Nomor di sini hanya ID yang pernah terlihat — sebelum order, ketersediaan dicek ulang ke server.'));
-  const act = await askChoice('Pilih: [1] harvest sekarang, [2] lihat nomor, [3] order nomor dari database, [0] kembali: ', ['1', '2', '3', '0']);
-  if (act === '1') {
-    const roundsRaw = await ask('Berapa putaran sapuan? [Enter = 1, ketik "loop" = jalan terus sampai Ctrl+C]: ');
-    const loop = roundsRaw.toLowerCase() === 'loop';
-    const rounds = loop ? 1 : Math.max(Number(roundsRaw || 1) || 1, 1);
-    let intervalSec = 0;
-    if (loop) {
-      const iv = await ask('Jeda antar putaran (detik)? [Enter = 0, langsung gas tanpa jeda; isi detik, misal 60]: ');
-      intervalSec = Math.max(Number(iv || 0) || 0, 0);
+  showLists(paid, unpaid);
+  if (!paid.length) return;
+  for (;;) {
+    const sel = await ask('\nPilih No. untuk ambil QR, [S] tandai sudah di-scan, [Enter] kembali: ');
+    if (sel === '') return;
+    if (sel.toLowerCase() === 's') {
+      const raw = await ask('Nomor urut yang ditandai sudah di-scan (boleh banyak, pisah ";", misal 1;2) — [Enter] batal: ');
+      if (!raw) continue;
+      const idxs = [...new Set(raw.split(';').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n >= 1 && n <= paid.length))];
+      if (!idxs.length) { console.log(err('Tidak ada nomor urut yang valid.')); continue; }
+      for (const i of idxs) {
+        const o = paid[i - 1];
+        if (markOrderScanned(prov, o.order_id)) {
+          console.log(ok(`${o.order_number} (Order ${o.order_id}) ditandai sudah di-scan.`));
+          o.scanned = true;
+        } else console.log(err(`Gagal menandai ${o.order_number} — file order tidak ditemukan.`));
+      }
+      showLists(paid, unpaid);
+      continue;
     }
-    console.log(paint('gray', loop
-      ? (intervalSec > 0
-        ? `Mode LOOP — putaran berulang tiap ${intervalSec} dtk sampai Ctrl+C. Database tersimpan tiap putaran.`
-        : 'Mode LOOP — langsung gas tanpa jeda antar putaran, sampai Ctrl+C. Database tersimpan tiap putaran.')
-      : `Menyapu ${rounds} putaran...`));
-    await core.harvestNumbers({
-      rounds, loop, intervalSec, delayMs: 500,
-      onProgress: (p) => {
-        if (p.roundDone) {
-          process.stdout.write(`\n   putaran ${p.round} selesai — baru: ${p.newFound} nomor, dicek: ${p.checked} (unik: ${p.unique})`);
-          return;
-        }
-        if (p.rateLimited) {
-          process.stdout.write('\n   ⚠️ kena throttle (429) — menunggu, lalu coba lagi...');
-          return;
-        }
-        process.stdout.write(`\r   putaran ${p.round} — kata kunci "${p.term}" — dicek ${p.checked} (unik ${p.unique}), baru ${p.newFound}...`);
-      },
-    });
-    const s2 = core.summarizeDb(core.loadDb());
-    console.log(`\n${ok(`Database sekarang: ${s2.total} nomor ` +
-      `(${(s2.byDigits['10'] || 0)}x 10 digit, ${(s2.byDigits['11'] || 0)}x 11 digit, ` +
-      `${(s2.byDigits['12'] || 0)}x 12 digit; ` +
-      `${(s2.byPattern.triple || 0)} triple, ${(s2.byPattern.quartet || 0)} quartet).`)}`);
-  } else if (act === '2') {
-    const digitsRaw = await ask('Filter digit (10, 11, 12 — Enter = semua): ');
-    const pattern = (await ask('Filter pola (triple / quartet — Enter = semua): ')).toLowerCase();
-    const digits = new Set(digitsRaw.split(',').map((s) => Number(s.trim())).filter((n) => n > 0));
-    const list = core.queryDb(core.loadDb(), {
-      digits, pattern: pattern === 'triple' || pattern === 'quartet' ? pattern : null, limit: 50,
-    });
-    if (!list.length) { console.log(info('Tidak ada nomor yang cocok — harvest dulu.')); return; }
-    console.log(paint('gray', `Menampilkan ${list.length} nomor (maks 50):`));
-    list.forEach((e, i) => {
-      const avail = e.available === true ? paint('green', 'tersedia')
-        : e.available === false ? paint('red', 'tidak tersedia') : paint('gray', 'belum dicek');
-      console.log(`  ${paint('cyan', String(i + 1) + '.')} ${paint('bold', e.number)} (${e.digits} digit, ${e.pattern}: ${e.runs.join(',')}) [${e.category}] id=${e.id} — ${avail}`);
-    });
-  } else if (act === '3') {
-    const list = core.queryDb(core.loadDb(), { limit: 50 });
-    if (!list.length) { console.log(info('Database kosong — harvest dulu (pilihan 1).')); return; }
-    list.forEach((e, i) => {
-      console.log(`  ${paint('cyan', String(i + 1) + '.')} ${paint('bold', e.number)} (${e.digits} digit, ${e.pattern}: ${e.runs.join(',')}) [${e.category}] id=${e.id}`);
-    });
-    const sel = await ask('\nPilih nomor [1-..], [Enter] kembali: ');
-    if (!sel) return;
-    const picked = list[Number(sel) - 1];
-    if (!picked) { console.log(err('Pilihan tidak ada.')); return; }
-    console.log(paint('gray', 'Mengecek ketersediaan nomor ke server...'));
-    const avail = await core.checkNumber(picked.id);
-    if (avail && avail.available === false) {
-      console.log(err(`Nomor ${picked.number} sudah tidak tersedia — dihapus dari database.`));
-      const db = core.loadDb();
-      db.numbers = db.numbers.filter((e) => e.number !== picked.number);
-      core.saveDb(db);
-      return;
+    const picked = paid[Number(sel) - 1];
+    if (!picked) { console.log(err('Pilihan tidak ada.')); continue; }
+    console.log(info('Mengambil QR eSIM (retry otomatis bila masih In-Progress)...'));
+    const esim = await fetchEsimFor(prov, picked);
+    showEsimResult(prov, picked, esim, picked.order_date);
+    markOrderPaid(prov, picked.order_id);
+    const markIt = await askChoice('Tandai order ini sudah di-scan? (ya/tidak, Enter = tidak): ', ['ya', 'tidak', '']);
+    if (markIt === 'ya') {
+      if (markOrderScanned(prov, picked.order_id)) {
+        console.log(ok('Ditandai sudah di-scan.'));
+        picked.scanned = true;
+      }
     }
-    console.log(ok(`Nomor ${picked.number} masih tersedia — lanjut order.`));
-    const pkgs = await core.listPackages();
-    const pkg = pkgs.find((p) => p.id === picked.package_id) || pkgs[0];
-    await orderFlow({ pkg, chosen: { id: picked.id, number: picked.number, label: picked.category } });
+    ({ paid, unpaid } = await load());
+    showLists(paid, unpaid);
+    if (!paid.length) return;
   }
 }
 
 // ---------------------------------------------------------------- main
 async function mainMenu() {
-  banner();
+  showHeader();
   for (;;) {
-    console.log(`
-${paint('bold', 'MENU UTAMA')}
-  ${paint('cyan', '1.')} ⚡  Quick Order (otomatis, bisa banyak)
-  ${paint('cyan', '2.')} 🛒  Order eSIM Baru
-  ${paint('cyan', '3.')} 🎯  Hunt Nomor Cantik
-  ${paint('cyan', '4.')} 📦  Lihat Paket eSIM
-  ${paint('cyan', '5.')} 🔍  Cek Status Order
-  ${paint('cyan', '6.')} 📱  Ambil QR eSIM (order sudah paid)
-  ${paint('cyan', '7.')} 📋  Riwayat Pesanan
-  ${paint('cyan', '8.')} 💰  Riwayat Pembayaran
-  ${paint('cyan', '9.')} 💎  Database Nomor Cantik
-  ${paint('cyan', '0.')} 🚪  Keluar
-`);
-    const choice = await askChoice(paint('bold', 'Pilih [0-9]: '), ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9']);
+    const items = [
+      '⚡  Quick Order (otomatis, bisa banyak)',
+      '🛒  Manual Order',
+      '🎯  Hunt Nomor Cantik',
+      '💎  Database Nomor Cantik',
+      '📋  Riwayat Pesanan',
+      '📱  Ambil QR eSIM (order sudah paid)',
+      '🚪  Exit',
+    ];
+    const choice = await select(items, {
+      hint: '↑/↓ pilih  •  Enter konfirmasi  •  atau ketik angka 1-7',
+    });
     try {
-      if (choice === '0') {
+      if (choice === null || choice === 6) {
         console.log(paint('green', '\nSampai jumpa! 👋'));
         break;
       }
-      if (choice === '1') await quickOrder();
-      else if (choice === '2') await orderFlow();
-      else if (choice === '3') {
-        const pkg = await pickPackage();
-        for (;;) {
-          const hit = await huntFlow(pkg);
-          if (!hit) { console.log(info('Tidak ketemu — kembali ke menu utama.')); break; }
-          console.log(`\nNomor ketemu: ${paint('bold', paint('green', hit.number))} [${hit.label}] id=${hit.id} (${hit.number.length} digit)`);
-          const act = await askChoice('Lanjut: [1] order dengan nomor ini, [2] hunt lagi, [0] kembali ke menu: ', ['1', '2', '0']);
-          if (act === '1') { await orderFlow({ pkg, chosen: hit }); break; }
-          if (act === '0') break;
-          // '2' -> hunt lagi dengan kriteria baru
-        }
+      if (choice === 0) {
+        const prov = await pickProvider();
+        if (prov) await quickOrder(prov);
+      } else if (choice === 1) {
+        const prov = await pickProvider();
+        if (prov) await orderFlow(prov);
+      } else if (choice === 2) {
+        const prov = await pickProvider();
+        if (prov) await huntMenu(prov);
+      } else if (choice === 3) {
+        const prov = await pickProvider();
+        if (prov) await dbMenu(prov);
+      } else if (choice === 4) {
+        const prov = await pickProvider();
+        if (prov) await historyMenu(prov);
+      } else if (choice === 5) {
+        const prov = await pickProvider();
+        if (prov) await esimMenu(prov);
       }
-      else if (choice === '4') await packagesMenu();
-      else if (choice === '5') await statusMenu();
-      else if (choice === '6') await esimMenu();
-      else if (choice === '7') await historyMenu();
-      else if (choice === '8') await paymentHistoryMenu();
-      else if (choice === '9') await dbMenu();
     } catch (e) {
       // Tampilkan pesan error SELENGKAPNYA (jangan potong baris pertama):
       // body balasan server (alasan 400/429/dsb) ada di baris berikutnya.
       console.log('\n' + err(e && e.message ? e.message : String(e)));
     }
-    if (choice !== '0') {
+    if (choice !== null && choice !== 6) {
+      if (stdinEnded && !lineQueue.length) break;
       await ask(paint('gray', '\nTekan Enter untuk kembali ke menu...'));
-      banner();
+      showHeader();
     }
   }
   if (rl) rl.close();
+  // stdin dibiarkan mengalir oleh emitKeypressEvents — pause supaya
+  // proses benar-benar berhenti setelah keluar dari menu.
+  try { process.stdin.pause(); } catch { /* abaikan */ }
 }
 
 if (require.main === module) {
@@ -1058,4 +1749,8 @@ if (require.main === module) {
   });
 }
 
-module.exports = { mainMenu, randomName, randomEmail, printQR, qrLines, brailleLines, saveEsimResult, expiryDate, parseOrderDate };
+module.exports = {
+  mainMenu, showHeader, printTable, select, randomName, randomEmail,
+  printQR, printQRFromPng, qrLines, brailleLines, qrModulesFromPng,
+  saveEsimResult, expiryDate, parseOrderDate, readHistory,
+};
