@@ -40,7 +40,8 @@ const qrcode = require('./qrcode.js');
 
 const OUT_DIR = path.join(__dirname, 'out');
 const HASIL_DIR = path.join(__dirname, 'hasil'); // hasil akhir order (txt + PNG eSIM)
-const ESIM_VALID_DAYS = 45; // eSIM biasanya kedaluwarsa 45 hari setelah order
+// Masa berlaku aktivasi eSIM per provider (hari) — ada di objek PROV
+// (IM3 45, Tri 365); jangan pakai satu angka global lagi.
 const POLL_SECONDS = 20;
 const ESIM_MAX_TRIES = 12;
 const ESIM_RETRY_SECONDS = 10;
@@ -50,6 +51,7 @@ const C = {
   reset: '\x1b[0m',
   bold: '\x1b[1m',
   dim: '\x1b[2m',
+  black: '\x1b[30m',
   red: '\x1b[31m',
   green: '\x1b[32m',
   yellow: '\x1b[33m',
@@ -57,6 +59,7 @@ const C = {
   magenta: '\x1b[35m',
   cyan: '\x1b[36m',
   gray: '\x1b[90m',
+  bgCyan: '\x1b[46m',
 };
 const paint = (color, s) => C[color] + s + C.reset;
 const ok = (s) => paint('green', '✅ ' + s);
@@ -221,7 +224,7 @@ function brailleLines(text) {
 // (EC level L, modul lebih sedikit) -> border minimal (1) -> braille
 // (super ringkas, 1 karakter = 2x4 modul). Isi QR-nya tetap sama persis
 // di semua varian, hanya ketahanan koreksi error & ukuran tampil beda.
-function printQR(text, label) {
+function printQR(text, label, indent = 0, showLabel = true) {
   const cols = process.stdout.columns || 80;
   const variants = [
     { ec: 'M', quiet: 4, note: '' },
@@ -229,27 +232,38 @@ function printQR(text, label) {
     { ec: 'L', quiet: 2, note: ' (mode ringkas, EC level L, supaya muat di layar)' },
     { ec: 'L', quiet: 1, note: ' (mode ringkas, EC level L, border minimal)' },
   ];
+  const pad = ' '.repeat(Math.max(0, indent));
   for (const v of variants) {
     const { lines, width } = qrLines(text, v.ec, v.quiet);
     if (width <= cols) {
-      console.log('\n' + paint('bold', `📷 ${label} — scan dari layar ini:${v.note}`));
+      if (showLabel) console.log('\n' + paint('bold', `📷 ${label} — scan dari layar ini:${v.note}`));
       for (const line of lines) {
-        console.log('\x1b[47m\x1b[30m' + line + '\x1b[0m');
+        console.log(pad + '\x1b[47m\x1b[30m' + line + '\x1b[0m');
       }
       return true;
     }
   }
   const b = brailleLines(text);
   if (b.width <= cols) {
-    console.log('\n' + paint('bold', `📷 ${label} — scan dari layar ini: (mode super ringkas, braille — kalau gagal scan, buka file PNG di ./out/)`));
+    if (showLabel) console.log('\n' + paint('bold', `📷 ${label} — scan dari layar ini: (mode super ringkas, braille — kalau gagal scan, buka file PNG di ./out/)`));
     for (const line of b.lines) {
-      console.log('\x1b[47m\x1b[30m' + line + '\x1b[0m');
+      console.log(pad + '\x1b[47m\x1b[30m' + line + '\x1b[0m');
     }
     return true;
   }
   console.log('\n' + warn(`Terminal terlalu sempit (${cols} kolom) untuk menampilkan QR ini — QR tidak ditampilkan supaya tidak rusak.`));
   console.log(paint('gray', '   Putar HP ke landscape / kecilkan font, atau scan file PNG-nya yang tersimpan di ./out/.'));
   return false;
+}
+// Lebar QR yang akan tampil (varian pertama yang muat) — untuk menengahkan
+// QR di dalam tiket. Cerminan tangga varian di printQR.
+function qrDisplayWidth(text) {
+  const cols = process.stdout.columns || 80;
+  for (const v of [{ ec: 'M', quiet: 4 }, { ec: 'M', quiet: 2 }, { ec: 'L', quiet: 2 }, { ec: 'L', quiet: 1 }]) {
+    const { width } = qrLines(text, v.ec, v.quiet);
+    if (width <= cols) return width;
+  }
+  return brailleLines(text).width;
 }
 
 // ------------------------------------------------- QR dari file PNG (Tri)
@@ -689,37 +703,71 @@ function fmtDateWIB(d) {
   if (!d) return '-';
   return fmtWIB.format(d).replace(/\./g, ':') + ' WIB';
 }
+// Format tanggal ala preview: "28 Nov 2026, 20.15 WIB" (bulan singkat).
+const fmtDateID = new Intl.DateTimeFormat('id-ID', {
+  timeZone: 'Asia/Jakarta', year: 'numeric', month: 'short', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hour12: false,
+});
+function fmtDateShort(d) {
+  if (!d) return '-';
+  return fmtDateID.format(d).replace(/\./g, ':') + ' WIB';
+}
+const fmtDateOnlyID = new Intl.DateTimeFormat('id-ID', {
+  timeZone: 'Asia/Jakarta', year: 'numeric', month: 'short', day: '2-digit',
+});
+function fmtDateOnly(d) {
+  if (!d) return '-';
+  return fmtDateOnlyID.format(d);
+}
 function parseOrderDate(s) {
   if (!s) return null;
   const d = new Date(String(s).replace(' ', 'T') + '+07:00');
   return Number.isNaN(d.getTime()) ? null : d;
 }
-function expiryDate(orderDate) {
+function expiryDate(orderDate, days = 45) {
   const d = parseOrderDate(orderDate);
   if (!d) return null;
-  return new Date(d.getTime() + ESIM_VALID_DAYS * 24 * 60 * 60 * 1000);
+  return new Date(d.getTime() + days * 24 * 60 * 60 * 1000);
+}
+// ------------------------------------------------- layout "Tiket" eSIM
+// Lebar tiket (karakter) — band warna & garis perforasi sepanjang ini.
+const TICKET_W = 54;
+function ticketBandText(label) {
+  const left = ` eSIM — ${label}`;
+  const right = 'Siap di-scan ';
+  return left + ' '.repeat(Math.max(1, TICKET_W - left.length - right.length)) + right;
+}
+// Kode aktivasi LPA:1$host$matching-id — belah setelah '$' kedua supaya
+// tidak meluber di layar portrait (dulu satu baris 50+ karakter).
+function wrapActivationCode(code) {
+  const s = String(code || '');
+  const parts = s.split('$');
+  if (parts.length >= 3) return [`${parts[0]}$${parts[1]}$`, parts.slice(2).join('$')];
+  return [s];
 }
 // Simpan hasil eSIM ke folder hasil/ dengan NAMA FILE SAMA:
 //   hasil/esim-<order_id>.png  (QR eSIM) — IM3
 //   hasil/esim-tri-<order_id>.png — Tri
 //   hasil/esim[-tri]-<order_id>.txt  (data eSIM: nomor, paket, tanggal, expired, kode aktivasi)
-function saveEsimResult({ providerLabel, filePrefix, orderId, orderNumber, packageName, orderDate, activationCode, qrCode }) {
+function saveEsimResult({ providerLabel, filePrefix, orderId, orderNumber, packageName, orderDate, activationCode, qrCode, validDays = 45 }) {
   fs.mkdirSync(HASIL_DIR, { recursive: true });
   const base = `${filePrefix}${orderId}`;
   const pngFile = path.join(HASIL_DIR, `${base}.png`);
   fs.writeFileSync(pngFile, Buffer.from(qrCode, 'base64'));
   const made = parseOrderDate(orderDate);
-  const exp = expiryDate(orderDate);
+  const exp = expiryDate(orderDate, validDays);
+  const acLines = wrapActivationCode(activationCode);
   const txt = [
-    `eSIM ${providerLabel} — data aktivasi`,
-    '=========================',
+    '='.repeat(TICKET_W),
+    '  ' + ticketBandText(providerLabel).trim(),
+    '='.repeat(TICKET_W),
     `Nomor          : ${orderNumber || '-'}`,
+    `Nomor Order    : ${orderId}`,
     `Paket          : ${packageName || '-'}`,
-    `Order ID       : ${orderId}`,
-    `Tanggal order  : ${made ? fmtDateWIB(made) : (orderDate || '-')}`,
-    `Berlaku sampai : ${exp ? fmtDateWIB(exp) + ' (45 hari dari order)' : '±45 hari dari tanggal order'}`,
-    '',
-    `Activation code: ${activationCode}`,
+    `Tanggal order  : ${made ? fmtDateShort(made) : (orderDate || '-')}`,
+    `Kadaluarsa     : ${exp ? fmtDateOnly(exp) + ` (${validDays} hari)` : `±${validDays} hari dari tanggal order`}`,
+    'Aktivation Code:',
+    ...acLines.map((l) => '  ' + l),
     '',
     'Cara pakai: scan QR di file PNG-nya (namanya sama dengan file ini),',
     'atau masukkan activation code manual di HP (Tambah eSIM).',
@@ -730,10 +778,11 @@ function saveEsimResult({ providerLabel, filePrefix, orderId, orderNumber, packa
   fs.writeFileSync(txtFile, txt);
   return { pngFile, txtFile };
 }
-function showEsimDates(orderDate) {
-  const exp = expiryDate(orderDate);
-  console.log(`   ${paint('bold', 'Tanggal order  :')} ${orderDate || '-'}`);
-  console.log(`   ${paint('bold', 'Berlaku sampai :')} ${exp ? fmtDateWIB(exp) + ' (45 hari)' : '±45 hari dari tanggal order'}`);
+function showEsimDates(orderDate, days = 45) {
+  const exp = expiryDate(orderDate, days);
+  const made = parseOrderDate(orderDate);
+  console.log(`   ${paint('bold', 'Tanggal order  :')} ${made ? fmtDateShort(made) : (orderDate || '-')}`);
+  console.log(`   ${paint('bold', 'Kadaluarsa     :')} ${exp ? fmtDateOnly(exp) + paint('green', ` (${days} hari)`) : `±${days} hari dari tanggal order`}`);
 }
 
 // ------------------------------------------------- provider
@@ -744,12 +793,12 @@ const PROV = {
   im3: {
     key: 'im3', label: 'IM3', core: im3, defaultPkg: 4324,
     orderPrefix: 'order-', hasilPrefix: 'esim-', qrisPrefix: 'qris-',
-    dbLabel: 'db/nomorcantik.json',
+    dbLabel: 'db/nomorcantik.json', validDays: 45,
   },
   tri: {
     key: 'tri', label: 'Tri', core: tri, defaultPkg: 14,
     orderPrefix: 'order-tri-', hasilPrefix: 'esim-tri-', qrisPrefix: 'qris-tri-',
-    dbLabel: 'db/nomorcantik-tri.json',
+    dbLabel: 'db/nomorcantik-tri.json', validDays: 365,
   },
 };
 function orderFileName(prov, orderId) {
@@ -970,22 +1019,38 @@ async function fetchEsimFor(prov, o) {
 }
 
 // Tampilkan QR eSIM yang baru didapat + simpan ke hasil/.
+// Layout "Tiket" (dipilih user 28 Nov 2026): band warna di atas, detail,
+// garis perforasi, QR di tengah, path file relatif (pendek). File temp
+// out/esim-<timestamp>.png yang dulu bikin bingung sudah tidak ditulis lagi.
 function showEsimResult(prov, o, esim, orderDate) {
   const p = PROV[prov];
-  const file = saveB64Png(esim.qrCode, `${p.hasilPrefix}${Date.now()}.png`);
-  console.log('\n' + ok('QR eSIM didapat:'));
-  printQR(esim.activation_code, 'QR eSIM');
-  console.log(`   ${paint('bold', 'QR PNG          :')} ${file}`);
-  if (o.order_number) console.log(`   ${paint('bold', 'Nomor           :')} ${o.order_number} — ${o.package_name || ''}`);
-  showEsimDates(orderDate);
-  console.log(`   ${paint('bold', 'Activation code :')} ${esim.activation_code}`);
+  const days = p.validDays || 45;
+  const W = TICKET_W;
+  // Band tiket: latar cyan + teks hitam tebal (aman di semua terminal —
+  // kalaupun latar berwarna tidak didukung, teks hitam tetap terbaca).
+  console.log('\n' + C.bgCyan + C.black + C.bold + ticketBandText(p.label) + C.reset);
+  console.log('');
+  if (o.order_number) console.log(`   ${paint('bold', 'Nomor          :')} ${paint('bold', o.order_number)}`);
+  console.log(`   ${paint('bold', 'Nomor Order    :')} ${o.order_id}`);
+  if (o.package_name) console.log(`   ${paint('bold', 'Paket          :')} ${o.package_name}`);
+  showEsimDates(orderDate, days);
+  console.log(`   ${paint('bold', 'Aktivation Code:')}`);
+  for (const l of wrapActivationCode(esim.activation_code)) {
+    console.log(`     ${paint('cyan', l)}`);
+  }
+  console.log(paint('gray', '- '.repeat(W / 2)));
+  const indent = Math.max(0, Math.floor((W - qrDisplayWidth(esim.activation_code)) / 2));
+  const shown = printQR(esim.activation_code, 'QR eSIM', indent, false);
   const saved = saveEsimResult({
     providerLabel: p.label, filePrefix: p.hasilPrefix,
     orderId: o.order_id, orderNumber: o.order_number, packageName: o.package_name,
     orderDate, activationCode: esim.activation_code, qrCode: esim.qrCode,
+    validDays: days,
   });
-  console.log(`   ${paint('bold', 'Hasil tersimpan :')} ${saved.txtFile}`);
-  console.log(`                     ${saved.pngFile}`);
+  console.log('');
+  console.log(paint('gray', `   Hasil tersimpan : hasil/${p.hasilPrefix}${o.order_id}.txt`));
+  console.log(paint('gray', `                     hasil/${p.hasilPrefix}${o.order_id}.png`));
+  if (!shown) console.log(paint('bold', `   Scan file PNG-nya: hasil/${p.hasilPrefix}${o.order_id}.png`));
   console.log(paint('yellow', '   (kode ini rahasia — jangan disebar)'));
   return saved;
 }
@@ -1784,5 +1849,5 @@ if (require.main === module) {
 module.exports = {
   mainMenu, showHeader, printTable, select, randomName, randomEmail,
   printQR, printQRFromPng, qrLines, brailleLines, qrModulesFromPng,
-  saveEsimResult, expiryDate, parseOrderDate, readHistory,
+  saveEsimResult, showEsimResult, expiryDate, parseOrderDate, readHistory,
 };
