@@ -674,10 +674,10 @@ function randomName() {
   const belakang = NAMA_BELAKANG[Math.floor(Math.random() * NAMA_BELAKANG.length)];
   return `${depan} ${belakang}`;
 }
-function randomEmail(name, domain = 'sir.my.id') {
+function randomEmail(name, domain = '6mail.my.id') {
   // awalan email = nama tanpa spasi, huruf kecil + domain.
-  // Tri pakai @6mail.my.id (OTP Tri dibaca otomatis dari Catchmail);
-  // IM3 tetap @sir.my.id.
+  // Kedua provider kini pakai @6mail.my.id — OTP (Tri sejak 30 Nov 2026,
+  // IM3 sejak 1 Des 2026) dibaca otomatis dari Catchmail.
   const prefix = name.toLowerCase().replace(/[^a-z]/g, '');
   return `${prefix}@${domain}`;
 }
@@ -948,12 +948,15 @@ async function checkAvailability(prov, chosen) {
 // qris_b64 (base64 PNG QRIS; Tri) untuk ditampilkan di terminal.
 // Lempar error apa adanya bila server menolak (misal Tri 40011
 // "number already taken" — nomor sudah diambil orang lain).
-// Verifikasi email Tri via OTP (wajib sejak ~30 Nov 2026): minta OTP ->
-// baca otomatis dari Catchmail (bila @6mail.my.id) atau tempel manual ->
-// validate -> kembalikan otp_session untuk create order. Throw bila gagal.
-async function verifyTriEmail(email) {
-  console.log(paint('cyan', '   Verifikasi email Tri (OTP) ...'));
-  return await tri.verifyEmailOtp(email, {
+// Verifikasi email via OTP (wajib Tri sejak ~30 Nov 2026, IM3 sejak
+// 1 Des 2026): minta OTP -> baca otomatis dari Catchmail (bila
+// @6mail.my.id) atau tempel manual -> validate -> kembalikan otp_session
+// untuk create order. Throw bila gagal.
+async function verifyEmailOtp(prov, email) {
+  const core = prov === 'tri' ? tri : im3;
+  const label = prov === 'tri' ? 'Tri' : 'IM3';
+  console.log(paint('cyan', `   Verifikasi email ${label} (OTP) ...`));
+  return await core.verifyEmailOtp(email, {
     onStatus: (m) => console.log(paint('gray', `   ${m}`)),
     getManualCode: async () => {
       const c = await ask('   Kode OTP 4 digit dari email (Enter = batal): ');
@@ -964,8 +967,11 @@ async function verifyTriEmail(email) {
 
 async function createOrderFor(prov, { pkg, chosen, name, email, phone }) {
   if (prov === 'im3') {
+    // IM3 wajib verifikasi email (OTP) sejak 1 Des 2026 — session OTP
+    // berlaku 300 detik, jadi verifikasi dilakukan tepat sebelum create.
+    const otpEmailSession = await verifyEmailOtp(prov, email);
     const created = await im3.createOrder({
-      numberId: chosen.id, name, phone, email, packageId: pkg.id,
+      numberId: chosen.id, name, phone, email, packageId: pkg.id, otpEmailSession,
     });
     const detail = await im3.orderDetail(decodeURIComponent(created.order_code));
     const result = {
@@ -984,9 +990,9 @@ async function createOrderFor(prov, { pkg, chosen, name, email, phone }) {
     saveJson(result, `order-${result.order_id}.json`);
     return result;
   }
-  // Tri wajib verifikasi email (OTP) sebelum create — session OTP berlaku
-  // 300 detik, jadi verifikasi dilakukan tepat sebelum create order.
-  const otpEmailSession = await verifyTriEmail(email);
+  // Kedua provider wajib verifikasi email (OTP) sebelum create — session
+  // OTP berlaku 300 detik, jadi verifikasi dilakukan tepat sebelum create.
+  const otpEmailSession = await verifyEmailOtp(prov, email);
   const created = await tri.createOrder({
     msisdn: chosen.msisdn, name, phone, email, packageId: pkg.id, otpEmailSession,
   });
@@ -1279,8 +1285,8 @@ async function inputNameEmail(prov) {
   }
   if (name.length < 2) throw new Error('nama minimal 2 karakter.');
   // --- Email: manual atau random (tanpa konfirmasi email) ---
-  // Tri: random = @6mail.my.id (OTP Tri dibaca otomatis dari Catchmail).
-  const emailDomain = prov === 'tri' ? '6mail.my.id' : 'sir.my.id';
+  // Kedua provider: random = @6mail.my.id (OTP dibaca otomatis dari Catchmail).
+  const emailDomain = '6mail.my.id';
   let email = '';
   const emailMode = await askChoice(`Email: [1] ketik manual, [2] random (nama tanpa spasi @${emailDomain}): `, ['1', '2', '']);
   if (emailMode === '2') {
@@ -1290,9 +1296,7 @@ async function inputNameEmail(prov) {
     email = await ask('Email: ');
   }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('email tidak valid.');
-  if (prov === 'tri') {
-    console.log(paint('gray', 'Tri akan mengirim kode OTP ke email ini sebelum order dibuat — bila @6mail.my.id dibaca otomatis, bila email lain kamu akan diminta menempel kodenya.'));
-  }
+  console.log(paint('gray', `${prov === 'tri' ? 'Tri' : 'IM3'} akan mengirim kode OTP ke email ini sebelum order dibuat — bila @6mail.my.id dibaca otomatis, bila email lain kamu akan diminta menempel kodenya.`));
   const phonePrompt = prov === 'tri'
     ? 'Nomor WA (opsional, Enter = kosong): '
     : 'Nomor WhatsApp (opsional, Enter = kosong): ';
@@ -1376,6 +1380,7 @@ async function quickOrder(prov) {
   console.log(`\n${paint('bold', 'Rencana:')} ${n}x ${paint('bold', pkg.name)} — ${paint('green', rupiah(pkg.price))} (total ${paint('green', rupiah(pkg.price * n))})`);
   console.log(paint('gray', 'Nomor, nama, dan email dipilih otomatis (random). QRIS tiap order tampil langsung di sini, lalu dicek pembayarannya bareng-bareng.'));
   if (prov === 'tri') console.log(paint('gray', 'Tri: email random @6mail.my.id — kode OTP Tri dibaca otomatis sebelum tiap order dibuat.'));
+  if (prov === 'im3') console.log(paint('gray', 'IM3: email random @6mail.my.id — kode OTP IM3 dibaca otomatis sebelum tiap order dibuat.'));
   console.log(paint('yellow', 'Order NYATA langsung dibuat — tidak ada konfirmasi kedua.'));
   // ---- fase 1: buat semua order ----
   const orders = [];
@@ -1390,8 +1395,8 @@ async function quickOrder(prov) {
       const chosen = await pickRandomNumber(prov, pkg);
       if (!chosen) { console.log(err(`Order ${i + 1}: tidak dapat nomor — lewati.`)); break; }
       const name = randomName();
-      // Tri: email random @6mail.my.id (OTP dibaca otomatis dari Catchmail).
-      const email = randomEmail(name, prov === 'tri' ? '6mail.my.id' : 'sir.my.id');
+      // Email random @6mail.my.id untuk kedua provider (OTP dibaca otomatis dari Catchmail).
+      const email = randomEmail(name, '6mail.my.id');
       console.log(`Nomor: ${paint('bold', chosen.number)} [${chosen.label}] | Nama: ${name} | Email: ${email}`);
       try {
         result = await createOrderFor(prov, { pkg, chosen, name, email, phone: '' });
@@ -1961,5 +1966,5 @@ module.exports = {
   mainMenu, showHeader, printTable, select, randomName, randomEmail,
   printQR, printQRFromPng, qrLines, brailleLines, qrModulesFromPng,
   saveEsimResult, showEsimResult, expiryDate, parseOrderDate, readHistory,
-  verifyTriEmail,
+  verifyEmailOtp,
 };
