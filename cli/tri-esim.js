@@ -9,6 +9,14 @@
  * ID order NUMERIK, esim/status dipanggil dengan ID numerik.
  * Tanpa login, tanpa cookie/auth, tanpa Google Sign-In.
  *
+ * PERUBAHAN 1 Des 2026: create order Tri kini WAJIB email terverifikasi
+ * (backend menolak 422 bila tidak ada otp_email_session / sso_email_session).
+ * Alur OTP: POST /api/otp/email/create {email, stype:"ESIMPRE3ID"} ->
+ * baca kode 4 digit dari inbox -> POST /api/otp/email/validate/{session}
+ * {answer} -> otp_session dipakai sebagai field top-level otp_email_session
+ * di create. Otomatis dibaca dari Catchmail bila email @6mail.my.id
+ * (teruji live 1 Des 2026); lihat verifyEmailOtp().
+ *
  * Alur: paket -> cari nomor -> create order (QRIS)
  *   -> polling paycheck sampai status 3 (paid) -> ambil QR eSIM.
  *
@@ -40,6 +48,7 @@ const readline = require('node:readline');
 
 const BASE = 'https://ola-api.ioh.co.id';
 const SITE = 'https://perdana.tri.co.id';
+const CATCHMAIL = 'https://api.catchmail.io'; // baca OTP (tanpa auth, limit 1 req/detik/IP)
 const OUT_DIR = path.join(__dirname, 'out');
 const UTM = 'utm_source=webperdol-Owned+Channel&utm_medium=card&utm_campaign=ordereSIM';
 const SOF_QRIS = '117'; // key QRIS dari POST /api/payment/method/ESIMPRE3ID
@@ -471,7 +480,7 @@ async function checkNumber(number, attempts = 3) {
 }
 
 // ------------------------------------------------------------ order
-async function createOrder({ msisdn, name, phone, email, packageId, sessionId }) {
+async function createOrder({ msisdn, name, phone, email, packageId, sessionId, otpEmailSession }) {
   const sid = sessionId || genSessionId();
   if (!sessionId) {
     // Situs memanggil traffic dulu; session_id yang sama dipakai di create.
@@ -487,6 +496,9 @@ async function createOrder({ msisdn, name, phone, email, packageId, sessionId })
     bonus_id: 0,
     session_id: sid,
   };
+  // Sejak ~30 Nov 2026: email harus terverifikasi — otp_email_session
+  // adalah field TOP-LEVEL (di luar contact). Tanpa ini backend menolak 422.
+  if (otpEmailSession) body.otp_email_session = otpEmailSession;
   const res = await api('POST', `${BASE}/api/order/esim?${UTM}`, body,
     `${SITE}/payment`);
   // Respons dibungkus envelope {status, message, code, data:{...}}.
@@ -496,6 +508,200 @@ async function createOrder({ msisdn, name, phone, email, packageId, sessionId })
     throw new Error(`Create order gagal — respons tidak berisi order_code: ${JSON.stringify(res).slice(0, 500)}`);
   }
   return { ...data, order_code_decoded: decodeURIComponent(data.order_code) };
+}
+
+// ---------------------------------------------------------------- OTP email
+// Verifikasi email Tri (wajib sejak ~30 Nov 2026). Endpoint dipetakan dari
+// file JS situs (build af049611) + teruji live 1 Des 2026, lihat
+// ~/workspace/tri-esim/api-endpoints-from-har.md.
+function isCatchmailEmail(email) {
+  const d = String(email || '').split('@')[1] || '';
+  return d === '6mail.my.id' || d === 'catchmail.io';
+}
+
+// Ambil kode error OTP dari pesan error api() ("HTTP <status> ...\n<body>").
+function otpErrorCode(err) {
+  try {
+    const body = String((err && err.message) || '').split('\n').slice(1).join('\n');
+    const j = JSON.parse(body);
+    const e = (j && j.data && j.data.errors) || (j && j.errors) || j;
+    return { code: e && e.code, message: e && e.message, status: err && err.status };
+  } catch { return { code: null, message: null, status: err && err.status }; }
+}
+
+// Minta OTP ke email. Mengembalikan {otp_session, timeout (detik)}.
+// Error: code 40113 = domain tidak diizinkan; 40075 = cooldown (tunggu).
+async function requestEmailOtp(email) {
+  let res;
+  try {
+    res = await api('POST', `${BASE}/api/otp/email/create`,
+      { email, stype: 'ESIMPRE3ID', language: 'ID' }, `${SITE}/esim/package/overview`);
+  } catch (e) {
+    const { code, message } = otpErrorCode(e);
+    if (code === 40113 || code === '40113') {
+      const err = new Error(`Domain email ${String(email).split('@')[1] || ''} tidak diizinkan Tri untuk OTP — pakai email @6mail.my.id (otomatis) atau Gmail.`);
+      err.code = 'domain_not_allowed';
+      throw err;
+    }
+    if (code === 40075 || code === '40075') {
+      const secs = Number(String(message || '').match(/(\d+)/)?.[1] || 30) || 30;
+      const err = new Error(`Tri minta jeda ${secs} detik sebelum kirim OTP lagi (cooldown).`);
+      err.code = 'cooldown';
+      err.retryAfterSec = secs;
+      throw err;
+    }
+    throw new Error(`Minta OTP gagal: ${String(e.message || e).split('\n')[0]}`);
+  }
+  const data = (res && res.data) || res;
+  const errs = (data && data.errors) || null;
+  if (errs) {
+    if (errs.code === 40113 || errs.code === '40113') {
+      const err = new Error(`Domain email ${String(email).split('@')[1] || ''} tidak diizinkan Tri untuk OTP — pakai email @6mail.my.id (otomatis) atau Gmail.`);
+      err.code = 'domain_not_allowed';
+      throw err;
+    }
+    if (errs.code === 40075 || errs.code === '40075') {
+      const secs = Number(String(errs.message || '').match(/(\d+)/)?.[1] || 30) || 30;
+      const err = new Error(`Tri minta jeda ${secs} detik sebelum kirim OTP lagi (cooldown).`);
+      err.code = 'cooldown';
+      err.retryAfterSec = secs;
+      throw err;
+    }
+    throw new Error(`Minta OTP gagal (kode ${errs.code}): ${errs.message || ''}`);
+  }
+  if (!data || !data.otp_session) {
+    throw new Error(`Minta OTP gagal — respons tidak berisi otp_session: ${JSON.stringify(res).slice(0, 300)}`);
+  }
+  return { otp_session: data.otp_session, timeout: data.timeout || 300 };
+}
+
+// Verifikasi kode OTP (4 digit). TIDAK throw untuk kode salah/kedaluwarsa —
+// kembalikan {valid:false, reason} supaya pemanggil bisa coba lagi.
+// reason: 'invalid' (kode salah) | 'expired' | 'unavailable' | 'missing'.
+async function validateEmailOtp(otpSession, code) {
+  let res;
+  try {
+    res = await api('POST', `${BASE}/api/otp/email/validate/${encodeURIComponent(otpSession)}`,
+      { answer: String(code) }, `${SITE}/esim/package/overview`);
+  } catch (e) {
+    const { code: ec, message } = otpErrorCode(e);
+    if (ec === 40077 || ec === '40077') return { valid: false, reason: 'expired' };
+    if (ec === 40075 || ec === '40075') return { valid: false, reason: 'invalid' };
+    if (ec === 40088 || ec === '40088') return { valid: false, reason: 'unavailable' };
+    if (String(message || '').includes('email_session')) return { valid: false, reason: 'missing' };
+    return { valid: false, reason: 'error', message: String(e.message || e).split('\n')[0] };
+  }
+  const data = (res && res.data) || res;
+  if (data && data.valid === true) return { valid: true };
+  if (data && data.errors) {
+    const ec = data.errors.code;
+    if (ec === 40077 || ec === '40077') return { valid: false, reason: 'expired' };
+    if (ec === 40075 || ec === '40075') return { valid: false, reason: 'invalid' };
+    if (ec === 40088 || ec === '40088') return { valid: false, reason: 'unavailable' };
+    return { valid: false, reason: 'error', message: String(data.errors.message || '') };
+  }
+  return { valid: false, reason: 'invalid' };
+}
+
+// Ambil kode OTP 4 digit dari teks email (prioritaskan yang dekat kata OTP).
+function extractOtpCode(text) {
+  const t = String(text || '');
+  const near = t.match(/(?:OTP|kode|verifikasi|verification)[^\d]{0,40}(\d{4})/i);
+  if (near) return near[1];
+  const any = t.match(/\b(\d{4})\b/);
+  return any ? any[1] : null;
+}
+
+// Tunggu kode OTP masuk ke inbox Catchmail. Hanya pesan yang datang setelah
+// sinceMs yang dihitung (supaya OTP lama tidak terambil). Hormati limit
+// Catchmail 1 req/detik (poll tiap 3 dtk). Kembalikan kode atau null.
+async function waitOtpFromCatchmail(email, { timeoutMs = 60000, pollMs = 3000, sinceMs = 0 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const seen = new Set();
+  while (Date.now() < deadline) {
+    await sleep(pollMs);
+    let list;
+    try {
+      const r = await fetch(`${CATCHMAIL}/api/v1/mailbox?address=${encodeURIComponent(email)}&page=1&page_size=10`);
+      list = await r.json();
+    } catch { continue; }
+    const fresh = (list.messages || []).filter((m) => !seen.has(m.id) && Date.parse(m.date || 0) >= sinceMs);
+    for (const m of fresh) {
+      seen.add(m.id);
+      let full;
+      try {
+        const r2 = await fetch(`${CATCHMAIL}/api/v1/message/${m.id}?mailbox=${encodeURIComponent(email)}`);
+        full = await r2.json();
+      } catch { continue; }
+      const body = (full.body && (full.body.text || full.body.html || '')) || full.text || '';
+      const code = extractOtpCode(String(body).replace(/<[^>]+>/g, ' '));
+      if (code) return code;
+    }
+  }
+  return null;
+}
+
+// Orkestrasi lengkap: minta OTP -> dapatkan kode (otomatis via Catchmail
+// bila alamatnya Catchmail, atau lewat getManualCode bila disediakan) ->
+// validate -> kembalikan otp_session (untuk field otp_email_session di
+// create). Maks 2x minta OTP (bila kedaluwarsa) dan 2x percobaan kode per
+// session. Tanpa getManualCode dan bukan alamat Catchmail, gagal cepat
+// dengan pesan jelas (tanpa mengirim OTP sia-sia).
+async function verifyEmailOtp(email, { autoTimeoutMs = 60000, getManualCode = null, onStatus = () => {} } = {}) {
+  if (!isCatchmailEmail(email) && !getManualCode) {
+    throw new Error(`Email ${email} bukan @6mail.my.id — verifikasi OTP otomatis hanya bisa untuk alamat Catchmail. Pakai email @6mail.my.id, atau verifikasi lewat menu (tempel kode OTP manual).`);
+  }
+  const clean = (c) => String(c || '').replace(/\D/g, '').slice(0, 4);
+  for (let req = 1; req <= 2; req++) {
+    const sinceMs = Date.now();
+    let otp;
+    try {
+      onStatus(`Mengirim kode OTP ke ${email} ...`);
+      otp = await requestEmailOtp(email);
+    } catch (e) {
+      if (e.code === 'cooldown' && req < 2) {
+        const wait = Math.min(e.retryAfterSec || 30, 60);
+        onStatus(`Tri minta jeda ${wait} dtk sebelum kirim ulang — menunggu...`);
+        await sleep(wait * 1000);
+        continue;
+      }
+      throw e;
+    }
+    onStatus(`Kode OTP dikirim (berlaku ${otp.timeout || 300} dtk).`);
+    // Dua percobaan kode per session: pertama otomatis/manual, kedua manual
+    // saja (kode otomatis yang sama tidak akan berubah).
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      let code = null;
+      if (attempt === 1 && isCatchmailEmail(email)) {
+        onStatus('Menunggu kode OTP masuk ke inbox ...');
+        code = await waitOtpFromCatchmail(email, { timeoutMs: autoTimeoutMs, sinceMs });
+        if (code) onStatus('Kode OTP diterima, memverifikasi ...');
+      }
+      if (!code && getManualCode) {
+        code = clean(await getManualCode(email));
+        if (!code) throw new Error('Verifikasi OTP dibatalkan.');
+      }
+      if (!code || code.length !== 4) {
+        if (attempt === 1) continue;
+        throw new Error('Kode OTP tidak didapat — verifikasi email gagal.');
+      }
+      if (attempt === 2) onStatus('Memverifikasi kode OTP ...');
+      const v = await validateEmailOtp(otp.otp_session, code);
+      if (v.valid) {
+        onStatus('Email terverifikasi.');
+        return otp.otp_session;
+      }
+      if (v.reason === 'expired') break; // minta OTP baru (loop luar)
+      if (v.reason === 'unavailable' || v.reason === 'missing') {
+        throw new Error(`Verifikasi OTP gagal (${v.reason}) — coba lagi nanti.`);
+      }
+      onStatus('Kode OTP salah — coba lagi.');
+      if (!getManualCode) throw new Error('Kode OTP salah — verifikasi email gagal.');
+      if (attempt === 2) throw new Error('Kode OTP salah 2x — verifikasi email gagal. Coba order lagi.');
+    }
+    // sampai sini: OTP kedaluwarsa -> loop luar minta yang baru (maks 2x)
+  }
+  throw new Error('Kode OTP kedaluwarsa 2x — verifikasi email gagal. Coba lagi nanti.');
 }
 
 // order_detail: situs mengirim order_code APA ADANYA dari create
@@ -701,7 +907,12 @@ async function cmdOrder(args) {
   const avail = await checkNumber(msisdn);
   if (avail && avail.available === false) throw new Error(`nomor ${toLocal(msisdn)} tidak ditemukan di pool (kemungkinan sudah tidak tersedia).`);
 
-  const created = await createOrder({ msisdn, name, phone, email, packageId });
+  // Tri wajib verifikasi email (OTP) sejak ~30 Nov 2026 — otomatis via
+  // Catchmail bila email @6mail.my.id; email lain ditolak cepat di sini.
+  const otpEmailSession = await verifyEmailOtp(email, { getManualCode: null });
+  console.log('   Email terverifikasi (OTP).');
+
+  const created = await createOrder({ msisdn, name, phone, email, packageId, otpEmailSession });
   const detail = await orderDetail(created.order_code, email);
   const result = {
     provider: 'tri',
@@ -728,6 +939,23 @@ async function cmdOrder(args) {
   console.log('\nBayar QRIS-nya, lalu jalankan:');
   console.log(`   node tri-esim.js watch --order-id ${result.order_id} --order-code "${result.order_code}" --email "${email}"`);
   return result;
+}
+
+async function cmdOtp(args) {
+  const email = args.email;
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('butuh --email yang valid (mis. nama@6mail.my.id).');
+  }
+  // Hanya otomatis (Catchmail) — tanpa tempel manual di subcommand ini.
+  const session = await verifyEmailOtp(email, {
+    getManualCode: null,
+    onStatus: (m) => console.log('   ' + m),
+  });
+  if (args.json) return console.log(JSON.stringify({ email, verified: true, otp_session: session }, null, 2));
+  console.log(`\n✅ Email ${email} terverifikasi (OTP).`);
+  console.log('   otp_session siap dipakai sebagai otp_email_session di create order.');
+  console.log('   (Nilai session tidak ditampilkan — jangan disebar.)');
+  return { email, verified: true, otp_session: session };
 }
 
 async function cmdStatus(args) {
@@ -819,6 +1047,10 @@ tri-esim.js — CLI order eSIM Tri (tanpa dependensi, Node >= 18)
                        [--contains 4444] [--ends 123] [--max-attempts 50] [--json]
   node tri-esim.js order --package 14 --msisdn 62896... --name "X" --email "a@b.id"
                        [--phone 08..] --confirm [--json]
+                       (order otomatis verifikasi email via OTP; email
+                       @6mail.my.id dibaca otomatis dari Catchmail)
+  node tri-esim.js otp --email "nama@6mail.my.id" [--json]
+                       uji verifikasi email OTP saja (tanpa membuat order)
   node tri-esim.js status --order-id <id numerik> [--json]
   node tri-esim.js esim --order-id <id numerik> [--json]
   node tri-esim.js watch --order-id <id> --order-code "<token>" [--email ...] [--json]
@@ -830,6 +1062,10 @@ tri-esim.js — CLI order eSIM Tri (tanpa dependensi, Node >= 18)
 
 Catatan:
   - create order = order QRIS NYATA dan butuh --confirm.
+  - sejak ~30 Nov 2026 create order Tri butuh email terverifikasi (OTP):
+    perintah order otomatis minta OTP + baca dari Catchmail bila email @6mail.my.id
+    (atau @catchmail.io); email lain harus diverifikasi lewat menu
+    (tempel kode OTP manual). Tanpa verifikasi, backend menolak 422.
   - polling paycheck: 2 = menunggu bayar, 3 = paid. QRIS berlaku 10 menit.
   - setelah paid, esim/status (pakai ID numerik) mengembalikan
     qrCode (PNG 256x256) + activation_code (LPA, SM-DP+ rsp-eu.redteamobile.com).
@@ -858,6 +1094,7 @@ async function main() {
       case 'numbers': await cmdNumbers(args); break;
       case 'hunt': await cmdHunt(args); break;
       case 'order': await cmdOrder(args); break;
+      case 'otp': await cmdOtp(args); break;
       case 'status': await cmdStatus(args); break;
       case 'esim': await cmdEsim(args); break;
       case 'watch': await cmdWatch(args, !!args.json); break;
@@ -876,6 +1113,8 @@ if (require.main === module) main();
 module.exports = {
   listPackages, listNumbers, paymentMethods, createTraffic, genSessionId,
   checkNumber, createOrder, orderDetail, paycheck, esimStatus,
+  requestEmailOtp, validateEmailOtp, waitOtpFromCatchmail, verifyEmailOtp,
+  isCatchmailEmail, extractOtpCode,
   huntNumbers, matchNumber, classifyNumber, detectRuns,
   harvestNumbers, loadDb, saveDb, queryDb, summarizeDb,
   DB_FILE, HARVEST_TERMS, COMBO_TERMS, toMsisdn, toLocal,
