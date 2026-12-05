@@ -912,11 +912,78 @@ async function getNumbers(prov, pkgId, search) {
   return tri.listNumbers(pkgId, search);
 }
 
-// Ambil satu nomor acak yang tersedia: 1 batch, acak urutan, cek
-// satu-satu sampai ketemu yang available (maks 8 cek per batch).
+// ---- Database nomor yang sudah diambil orang lain ----
+// File: db/nomor-diambil.json (di-gitignore, data lokal saja).
+// Bentuk: { tri: { "0896...": { first, last, count } }, im3: {...} }.
+// Entri kedaluwarsa otomatis setelah TAKEN_TTL_MS — nomor bisa bebas lagi
+// bila order yang mengambilnya gagal/dilepas server.
+const TAKEN_FILE = path.join(__dirname, 'db', 'nomor-diambil.json');
+const TAKEN_TTL_MS = 7 * 24 * 3600 * 1000; // 7 hari
+function normNumber(n) {
+  const d = String(n || '').replace(/\D/g, '');
+  if (d.startsWith('62')) return '0' + d.slice(2);
+  return d;
+}
+function loadTaken() {
+  let db = {};
+  try { db = JSON.parse(fs.readFileSync(TAKEN_FILE, 'utf-8')); } catch { db = {}; }
+  if (!db || typeof db !== 'object') db = {};
+  const now = Date.now();
+  let pruned = false;
+  for (const prov of Object.keys(db)) {
+    if (!db[prov] || typeof db[prov] !== 'object') { delete db[prov]; pruned = true; continue; }
+    for (const num of Object.keys(db[prov])) {
+      const e = db[prov][num];
+      if (!e || typeof e.last !== 'number' || now - e.last > TAKEN_TTL_MS) { delete db[prov][num]; pruned = true; }
+    }
+    if (!Object.keys(db[prov]).length) { delete db[prov]; pruned = true; }
+  }
+  if (pruned) { try { saveTaken(db); } catch { /* abaikan */ } }
+  return db;
+}
+function saveTaken(db) {
+  fs.mkdirSync(path.dirname(TAKEN_FILE), { recursive: true });
+  fs.writeFileSync(TAKEN_FILE, JSON.stringify(db, null, 2) + '\n');
+}
+function isTaken(prov, number) {
+  const db = loadTaken();
+  return !!(db[prov] && db[prov][normNumber(number)]);
+}
+function recordTaken(prov, number, when = Date.now()) {
+  const num = normNumber(number);
+  if (!num) return;
+  const db = loadTaken();
+  if (!db[prov]) db[prov] = {};
+  const e = db[prov][num] || { first: when, count: 0 };
+  e.last = when;
+  e.count = (e.count || 0) + 1;
+  db[prov][num] = e;
+  saveTaken(db);
+}
+function listTaken(prov) {
+  const db = loadTaken();
+  const entries = Object.entries(db[prov] || {});
+  entries.sort((a, b) => b[1].last - a[1].last);
+  return entries.map(([number, e]) => ({ number, ...e }));
+}
+function removeTaken(prov, number) {
+  const db = loadTaken();
+  if (db[prov]) delete db[prov][normNumber(number)];
+  saveTaken(db);
+}
+function clearTaken(prov) {
+  const db = loadTaken();
+  if (prov) delete db[prov];
+  else { delete db.tri; delete db.im3; }
+  saveTaken(db);
+}
+
+// Ambil satu nomor acak yang tersedia: 1 batch, saring nomor yang sudah
+// tercatat diambil orang lain, acak urutan, cek satu-satu sampai ketemu
+// yang available (maks 8 cek per batch).
 async function pickRandomNumber(prov, pkg) {
   for (let attempt = 1; attempt <= 3; attempt++) {
-    const all = await getNumbers(prov, pkg.id, '');
+    const all = (await getNumbers(prov, pkg.id, '')).filter((c) => !isTaken(prov, c.number));
     for (let i = all.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
       [all[i], all[j]] = [all[j], all[i]];
@@ -1161,16 +1228,18 @@ async function manualPick(prov, pkg) {
     const search = await ask('Cari digit nomor (min 3, Enter = acak): ');
     if (search && search.length < 3) { console.log(err('Minimal 3 digit.')); continue; }
     const all = await getNumbers(prov, pkg.id, search);
-    if (!all.length) { console.log(warn('Tidak ada nomor — coba digit lain.')); continue; }
+    // Saring nomor yang sudah tercatat diambil orang lain.
+    const fresh = all.filter((n) => !isTaken(prov, n.number));
+    if (!fresh.length) { console.log(warn(all.length ? 'Nomor yang ketemu sudah diambil semua — coba digit lain.' : 'Tidak ada nomor — coba digit lain.')); continue; }
     console.log('');
     printTable(['No', 'Nomor', 'Digit', 'Label'],
-      all.map((n, i) => [String(i + 1), paint('bold', n.number), String(n.number.length), n.label || '']));
+      fresh.map((n, i) => [String(i + 1), paint('bold', n.number), String(n.number.length), n.label || '']));
     const sel = await ask('\nPilih: [Enter] = nomor 1, ketik angka = pilih nomor itu, X = batal, S = cari lagi: ');
     const s = sel.toLowerCase();
     if (s === 'x') return null;
     if (s === 's') continue;
-    if (sel === '') return all[0];
-    const chosen = all[Number(sel) - 1];
+    if (sel === '') return fresh[0];
+    const chosen = fresh[Number(sel) - 1];
     if (!chosen) { console.log(err('Pilihan tidak ada.')); continue; }
     return chosen;
   }
@@ -1210,6 +1279,8 @@ async function autoHuntPick(prov, pkg) {
     };
     if (prov === 'im3') huntArgs.categories = ['reg', 'platinum', 'gold', 'silver'];
     const res = await PROV[prov].core.huntNumbers(huntArgs);
+    // Saring nomor yang sudah tercatat diambil orang lain.
+    res.hits = res.hits.filter((n) => !isTaken(prov, n.number));
     process.stdout.write('\n');
     if (!res.hits.length) {
       if (res.rateLimited) {
@@ -1234,6 +1305,8 @@ async function autoHuntPick(prov, pkg) {
     }
     // S -> hunt ulang dengan kriteria yang sama (tanpa tanya kriteria lagi)
     const res2 = await PROV[prov].core.huntNumbers(huntArgs);
+    // Saring nomor yang sudah tercatat diambil orang lain.
+    res2.hits = res2.hits.filter((n) => !isTaken(prov, n.number));
     process.stdout.write('\n');
     if (!res2.hits.length) {
       console.log(err(`Tidak ketemu setelah ${res2.attempts} percobaan (${res2.checked} nomor dicek) — ulang dari pertanyaan kriteria.`));
@@ -1409,6 +1482,7 @@ async function quickOrder(prov) {
           const msg = String(e.message || e);
           if (msg.includes('already taken') || msg.includes('tidak tersedia')) {
             console.log(warn(`Nomor ${chosen.number} ternyata sudah diambil orang lain — coba nomor lain...`));
+            recordTaken(prov, chosen.number);
             continue;
           }
           throw e;
@@ -1474,6 +1548,7 @@ async function orderFlow(prov, preselected) {
       const msg = String(e.message || e);
       if (msg.includes('already taken') || msg.includes('tidak tersedia')) {
         console.log(err(`Nomor ${chosen.number} ternyata sudah diambil orang lain — pilih nomor lain.`));
+        recordTaken(prov, chosen.number);
         chosen = await pickNumberFlow(prov, pkg);
         if (!chosen) { console.log(info('Dibatalkan — kembali ke menu utama.')); return; }
         continue;
@@ -1573,6 +1648,42 @@ function filterLabel(f) {
   if (f.type === 'contains') return `mengandung '${f.value}'`;
   return '';
 }
+// Lihat / hapus daftar nomor yang sudah diambil orang lain (per provider).
+// Entri kedaluwarsa otomatis 7 hari sejak terakhir kena 40011.
+async function takenMenu(prov) {
+  const p = PROV[prov];
+  section(`🚫 Nomor Sudah Diambil — ${p.label}`);
+  console.log(paint('gray', 'Nomor di sini pernah gagal create karena sudah diambil orang lain — CLI tidak akan memilihnya lagi selama 7 hari sejak terakhir kena.'));
+  for (;;) {
+    const list = listTaken(prov);
+    if (!list.length) {
+      console.log(info('Belum ada nomor yang tercatat sudah diambil.'));
+      return;
+    }
+    printTable(['No', 'Nomor', 'Terakhir kena', 'Jumlah'],
+      list.map((e, i) => [String(i + 1), paint('bold', e.number), new Date(e.last).toLocaleString('id-ID'), String(e.count)]));
+    const act = (await ask('\n[H] Hapus satu  •  [A] Hapus semua  •  [K] Kembali: ')).toLowerCase();
+    if (act === 'k' || act === '') return;
+    if (act === 'a') {
+      const conf = await askChoice('Yakin hapus SEMUA nomor yang sudah diambil? (ya/tidak): ', ['ya', 'tidak']);
+      if (conf !== 'ya') { console.log(info('Dibatalkan.')); continue; }
+      clearTaken(prov);
+      console.log(ok('Daftar nomor yang sudah diambil sudah dikosongkan.'));
+      return;
+    }
+    if (act === 'h') {
+      const sel = await ask('Nomor urut yang dihapus [Enter] batal: ');
+      if (!sel) continue;
+      const picked = list[Number(sel) - 1];
+      if (!picked) { console.log(err('Pilihan tidak ada.')); continue; }
+      removeTaken(prov, picked.number);
+      console.log(ok(`Nomor ${picked.number} dihapus dari daftar — bisa dipilih lagi.`));
+      continue;
+    }
+    console.log(err('Pilihan tidak valid. Pakai H / A / K.'));
+  }
+}
+
 async function dbMenu(prov) {
   const p = PROV[prov];
   section(`💎 Database Nomor Cantik — ${p.label}`);
@@ -1612,9 +1723,14 @@ async function dbMenu(prov) {
     return { db, view, list, totalPages };
   };
   let { db, view, list, totalPages } = showTable();
-  if (!db.numbers.length) return;
+  if (!db.numbers.length) {
+    // Database nomor cantik kosong — tetap beri jalan ke daftar nomor diambil.
+    const t = (await ask('\n[T] Lihat nomor yang sudah diambil  •  [K] Kembali: ')).toLowerCase();
+    if (t === 't') await takenMenu(prov);
+    return;
+  }
   for (;;) {
-    const act = (await ask('\n[N] Next  •  [P] Prev  •  [O] Order  •  [H] Hapus  •  [R] Refresh  •  [F] Filter  •  [K] Kembali: ')).toLowerCase();
+    const act = (await ask('\n[N] Next  •  [P] Prev  •  [O] Order  •  [H] Hapus  •  [R] Refresh  •  [F] Filter  •  [T] Diambil  •  [K] Kembali: ')).toLowerCase();
     if (act === 'k' || act === '') return;
     if (act === 'n') {
       if (page >= totalPages - 1) { console.log(info('Sudah di halaman terakhir.')); continue; }
@@ -1698,6 +1814,12 @@ async function dbMenu(prov) {
       if (!list.length) return;
       continue;
     }
+    if (act === 't') {
+      await takenMenu(prov);
+      ({ db, view, list, totalPages } = showTable());
+      if (!list.length) return;
+      continue;
+    }
     if (act === 'r') {
       console.log(paint('gray', 'Mengecek ulang ketersediaan tiap nomor yang tampil...'));
       for (const e of list) {
@@ -1719,7 +1841,7 @@ async function dbMenu(prov) {
       if (!list.length) return;
       continue;
     }
-    console.log(err('Pilihan tidak valid. Pakai N / P / O / H / R / F / K.'));
+    console.log(err('Pilihan tidak valid. Pakai N / P / O / H / R / F / T / K.'));
   }
 }
 
