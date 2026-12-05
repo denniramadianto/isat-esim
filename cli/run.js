@@ -1268,10 +1268,10 @@ async function pickNumberFlow(prov, pkg) {
 
 async function inputNameEmail(prov) {
   section('Data Pembeli');
-  // --- Nama: manual atau random ---
+  // --- Nama: manual atau random (default Enter = random, biar cepat) ---
   let name = '';
-  const nameMode = await askChoice('Nama lengkap: [1] ketik manual, [2] random (nama Indonesia): ', ['1', '2', '']);
-  if (nameMode === '2') {
+  const nameMode = await askChoice('Nama lengkap: [1] ketik manual, [2] random (nama Indonesia), Enter = random: ', ['1', '2', '']);
+  if (nameMode === '2' || nameMode === '') {
     for (;;) {
       name = randomName();
       const use = await ask(`Nama random: ${paint('bold', name)} — pakai ini? [Enter = ya, "g" = ganti, ketik nama lain]: `);
@@ -1288,8 +1288,8 @@ async function inputNameEmail(prov) {
   // Kedua provider: random = @6mail.my.id (OTP dibaca otomatis dari Catchmail).
   const emailDomain = '6mail.my.id';
   let email = '';
-  const emailMode = await askChoice(`Email: [1] ketik manual, [2] random (nama tanpa spasi @${emailDomain}): `, ['1', '2', '']);
-  if (emailMode === '2') {
+  const emailMode = await askChoice(`Email: [1] ketik manual, [2] random (nama tanpa spasi @${emailDomain}), Enter = random: `, ['1', '2', '']);
+  if (emailMode === '2' || emailMode === '') {
     email = randomEmail(name, emailDomain);
     console.log(`Email random: ${paint('bold', email)} (konfirmasi email otomatis diisi sama)`);
   } else {
