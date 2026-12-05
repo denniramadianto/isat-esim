@@ -1455,8 +1455,8 @@ async function orderFlow(prov, preselected) {
   }
   const { name, email, phone } = await inputNameEmail(prov);
   console.log(`\n${paint('bold', 'Ringkasan:')} ${chosen.number} | ${pkg.name} ${rupiah(pkg.price)} | ${name} | ${email}`);
-  const okCreate = await askChoice('Buat order QRIS nyata? (ya/tidak): ', ['ya', 'tidak']);
-  if (okCreate !== 'ya') { console.log(info('Dibatalkan, tidak ada order yang dibuat.')); return; }
+  const okCreate = await askChoice('Buat order QRIS nyata? [Enter = ya, ketik "x" = batal]: ', ['ya', '', 'x', 'tidak', 't']);
+  if (okCreate === 'x' || okCreate === 'tidak' || okCreate === 't') { console.log(info('Dibatalkan, tidak ada order yang dibuat.')); return; }
 
   let result = null;
   for (;;) {
