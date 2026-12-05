@@ -1383,38 +1383,50 @@ async function quickOrder(prov) {
   if (prov === 'im3') console.log(paint('gray', 'IM3: email random @6mail.my.id — kode OTP IM3 dibaca otomatis sebelum tiap order dibuat.'));
   console.log(paint('yellow', 'Order NYATA langsung dibuat — tidak ada konfirmasi kedua.'));
   // ---- fase 1: buat semua order ----
-  const orders = [];
-  for (let i = 0; i < n; i++) {
-    if (i > 0) {
-      console.log(paint('gray', `\nJeda ${CREATE_DELAY_MS / 1000} dtk sebelum order berikut (batas server: ~1 order / 6 dtk)...`));
-      await sleep(CREATE_DELAY_MS);
-    }
-    console.log(paint('cyan', `\n── Order ${i + 1}/${n} ──`));
-    let result = null;
-    for (let attempt = 1; attempt <= 2 && !result; attempt++) {
-      const chosen = await pickRandomNumber(prov, pkg);
-      if (!chosen) { console.log(err(`Order ${i + 1}: tidak dapat nomor — lewati.`)); break; }
-      const name = randomName();
-      // Email random @6mail.my.id untuk kedua provider (OTP dibaca otomatis dari Catchmail).
-      const email = randomEmail(name, '6mail.my.id');
-      console.log(`Nomor: ${paint('bold', chosen.number)} [${chosen.label}] | Nama: ${name} | Email: ${email}`);
-      try {
-        result = await createOrderFor(prov, { pkg, chosen, name, email, phone: '' });
-      } catch (e) {
-        const msg = String(e.message || e);
-        if (msg.includes('already taken') || msg.includes('tidak tersedia')) {
-          console.log(warn(`Nomor ${chosen.number} ternyata sudah diambil orang lain — coba nomor lain...`));
-          continue;
-        }
-        throw e;
+  // Bila tidak ada order yang berhasil (misal nomor keburu diambil orang
+  // lain 2x), tanyakan apakah mau coba lagi — default Enter = ya.
+  // Loop 2x percobaan per eSIM tetap dipertahankan.
+  let orders = [];
+  for (;;) {
+    orders = [];
+    for (let i = 0; i < n; i++) {
+      if (i > 0) {
+        console.log(paint('gray', `\nJeda ${CREATE_DELAY_MS / 1000} dtk sebelum order berikut (batas server: ~1 order / 6 dtk)...`));
+        await sleep(CREATE_DELAY_MS);
       }
+      console.log(paint('cyan', `\n── Order ${i + 1}/${n} ──`));
+      let result = null;
+      for (let attempt = 1; attempt <= 2 && !result; attempt++) {
+        const chosen = await pickRandomNumber(prov, pkg);
+        if (!chosen) { console.log(err(`Order ${i + 1}: tidak dapat nomor — lewati.`)); break; }
+        const name = randomName();
+        // Email random @6mail.my.id untuk kedua provider (OTP dibaca otomatis dari Catchmail).
+        const email = randomEmail(name, '6mail.my.id');
+        console.log(`Nomor: ${paint('bold', chosen.number)} [${chosen.label}] | Nama: ${name} | Email: ${email}`);
+        try {
+          result = await createOrderFor(prov, { pkg, chosen, name, email, phone: '' });
+        } catch (e) {
+          const msg = String(e.message || e);
+          if (msg.includes('already taken') || msg.includes('tidak tersedia')) {
+            console.log(warn(`Nomor ${chosen.number} ternyata sudah diambil orang lain — coba nomor lain...`));
+            continue;
+          }
+          throw e;
+        }
+      }
+      if (!result) continue;
+      console.log(ok(`Order ${i + 1} dibuat: ${result.order_number} — Order ${result.order_id} — ${rupiah(result.total_price)}`));
+      showQris(prov, result, `QRIS ${i + 1}/${n} — ${result.order_number} (berlaku ${result.expire_minutes} menit)`);
+      orders.push(result);
     }
-    if (!result) continue;
-    console.log(ok(`Order ${i + 1} dibuat: ${result.order_number} — Order ${result.order_id} — ${rupiah(result.total_price)}`));
-    showQris(prov, result, `QRIS ${i + 1}/${n} — ${result.order_number} (berlaku ${result.expire_minutes} menit)`);
-    orders.push(result);
+    if (orders.length) break;
+    console.log(err('Tidak ada order yang berhasil dibuat.'));
+    const again = (await ask('Coba lagi? [Enter = ya, ketik "tidak" = kembali ke menu]: ')).trim().toLowerCase();
+    if (again === 'tidak' || again === 't' || again === 'n') return;
+    console.log(paint('gray', `\nJeda ${CREATE_DELAY_MS / 1000} dtk sebelum coba lagi (batas server: ~1 order / 6 dtk)...`));
+    await sleep(CREATE_DELAY_MS);
+    console.log(paint('gray', 'Mencoba lagi dengan nomor baru...'));
   }
-  if (!orders.length) { console.log(err('Tidak ada order yang berhasil dibuat.')); return; }
   // ---- fase 2: cek pembayaran semua order bareng-bareng ----
   await watchQuickOrders(prov, orders);
 }
